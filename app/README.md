@@ -1,18 +1,16 @@
-# app/ · Tauri 2 托盘空壳（任务 71）
+# app/ · Tauri 2 托盘空壳（任务 71、73）
 
-> **仅限构建，禁止安装、裸跑和日常试用。** 本目录的 release exe 与 NSIS
-> 安装包只供构建核对，未经许可不得安装、不得裸跑、不得交付日常使用。
-> 唯一允许运行的方式：主管在本机用验收脚本全程验收——脚本在启动前原子
-> 创建与旧版同名的单实例互斥量 `Local\AdaptiveWindowManager_SingleInstance`
-> 并持有至本轮进程退出；互斥量已存在（旧版或另一轮验收正在运行）或创建
-> 失败时，脚本必须阻断并上报，绝不结束旧版进程；因此第二个验收启动会被
-> 拒绝，验收期间旧版尝试启动也会因互斥量已存在而提示并退出。
+> **仅限构建与主管验收，禁止安装、裸跑和日常试用。** NSIS 安装包只供构建核对。
+> release exe 只由主管按
+> [任务 73 真机清单](../docs/tasks/73-single-instance.md#主管真机清单)在隔离环境运行。
+> 单实例互斥量由应用自身持有。验证新版首实例时，须让 M0 验收脚本跳过代持，
+> 否则新版会判定已有实例。互斥测试只用自建隔离进程。
 
 新版工程根目录，与旧版 Python（`src/wm/`）并存到退役为止。本任务只交付
 Windows 托盘空壳：启动后只有托盘图标和「退出」菜单，无控制台、不创建主窗口
 或 WebView，只有托盘和框架内部消息窗口（主窗口配置 `create: false`，
 前端只构建、留离线资产）。
-热键、内建单实例、开机启动、窗口操作不在本任务（M1）；旧 Profile 库只读
+热键、开机启动、窗口操作排期在 M1；旧 Profile 库只读
 导入排期在 M3（能力 A）。
 
 ## 版本三处一致（0.4.0）
@@ -43,9 +41,9 @@ app/
   ui/tokens.ts          颜色/字号/间距令牌（禁止组件层写字面量）
   ui/src/               React + TypeScript 最小入口（不创建主窗口或 WebView，仅构建资产）
   src-tauri/            Cargo workspace
-    src/main.rs         绑定层：托盘、中文退出菜单、注册确认、日志、退出清理
+    src/main.rs         绑定层：启动互斥、托盘、中文退出菜单、注册确认和日志
     crates/wm-core/     纯逻辑：目录拼法、托盘注册确认状态机，可单测
-    crates/wm-win/      Windows 适配：DPI 每显示器 V2（其余后续里程碑进入）
+    crates/wm-win/      Windows 适配：DPI 每显示器 V2、单实例守卫与原生提示
     icons/icon.ico      复用 scripts/assets/app.ico（副本）
     capabilities/       最小权限（前端不调 Tauri 命令，permissions 为空）
 ```
@@ -60,9 +58,18 @@ app/
 `@tauri-apps/cli`（构建/打包）。未引入 `@tauri-apps/api`：空壳前端不调用
 Tauri 命令，后续里程碑真要用事件/命令返回时再加。
 
-Rust：`tauri`（`tray-icon` 功能，开托盘）为外壳；`windows` crate 只开
-`Win32_UI_HiDpi` 一个功能组（设 DPI 上下文），其余 Win32 能力按里程碑
-需要再开 feature，不预先全量引入。
+Rust：`tauri`（`tray-icon` 功能，开托盘）为外壳；`windows` 0.58 开启
+`Win32_UI_HiDpi`（DPI）、`Win32_System_Threading` 和 `Win32_Security`
+（创建互斥量）、`Win32_UI_WindowsAndMessaging`（原生提示）。
+
+## 新旧版单实例
+
+入口首先设置每显示器 V2，再用 `CreateMutexW` 获取与旧版相同的会话内互斥量
+`Local\AdaptiveWindowManager_SingleInstance`。如果已被持有，本次关闭多余句柄并
+记录启动拒绝，显示「自适应窗口管理器已在运行（可能是另一版本）。」确认后以 0
+退出。创建失败则记录 `CreateMutexW` 错误（含 HRESULT），以 1 退出。两种情况均
+在构建 Tauri 前结束。首实例的守卫持有句柄至退出，通过 `run_return` 保留
+退出回调、托盘清理和退出码，随后析构守卫。创建时未获得互斥量所有权，析构只关闭句柄。
 
 ## 退出生命周期
 
@@ -110,7 +117,7 @@ npm run tauri -- build --bundles nsis
 
 ## 后续里程碑才接管的功能
 
-- **M1：** 全局热键（含冲突检测/迁移/重绑）、内建单实例提示与退出、
+- **M1：** 全局热键（含冲突检测/迁移/重绑）、
   设置存储与开机自启、窗口枚举/身份与可见边框读写、撤销栈、提权窗口检测、
   逐窗口操作日志。
 - **M3：** 旧 Profile 库只读导入与缓存（排期在能力 A，不在 M1）。

@@ -1,7 +1,13 @@
 //! Windows 适配层。
 //!
-//! 空壳阶段只提供入口必须先做的 DPI 设置；窗口枚举、DWM、UIA、截图等
+//! 入口先设置 DPI，再做新旧版单实例检查；窗口枚举、DWM、UIA、截图等
 //! 按迁移计划在 M1+ 逐步进到这里，绑定层不直接散写 Win32 调用。
+
+#[cfg(windows)]
+mod single_instance;
+
+#[cfg(windows)]
+pub use single_instance::{show_running_instance_notice, SingleInstanceGuard};
 
 /// 在创建任何窗口前把进程设为每显示器 V2 感知。
 ///
