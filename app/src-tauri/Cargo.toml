@@ -6,7 +6,7 @@ members = ["crates/wm-core", "crates/wm-win"]
 # 应用初始版本：须与 app/package.json、app/src-tauri/tauri.conf.json 三处一致。
 version = "0.4.0"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.92"
 
 [package]
 name = "adaptive-wm"

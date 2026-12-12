@@ -4,10 +4,10 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::RunEvent;
 
 /// 托盘“退出”菜单项 id，与菜单事件里比对的字符串保持一致。
@@ -44,15 +44,19 @@ fn append_log(message: &str) {
     }
 }
 
-/// 建立托盘图标与中文退出菜单。
+/// 建立托盘图标与中文退出菜单，并返回托盘句柄供后台确认注册。
 /// 空壳只有“退出”一项：不接管热键、旧库、单实例、开机启动或任何窗口操作。
-fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+/// 注意：build 成功不等于图标已注册（tray-icon 0.27 在 NIM_ADD 失败时仍返回 Ok），
+/// 真实注册须由后台确认线程用 TrayIcon::rect() 复核后才记就绪。
+fn setup_tray(app: &tauri::App) -> Result<TrayIcon<tauri::Wry>, Box<dyn std::error::Error>> {
     let quit_item = MenuItem::with_id(app, QUIT_MENU_ID, "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("adaptive-wm")
         .menu(&menu)
-        .tooltip("自适应窗口管理器");
+        .tooltip("自适应窗口管理器")
+        // 显式关闭左键弹菜单：空壳左键不做事，菜单只由右键打开（默认左键也会弹，易误解）。
+        .show_menu_on_left_click(false);
     // 图标复用打包时嵌入的应用图标（scripts/assets/app.ico 的副本，见 icons/icon.ico）。
     // 没有图标就等于没有托盘入口，空壳将无处退出，所以直接报错交由调用方终止进程。
     if let Some(icon) = app.default_window_icon() {
@@ -61,7 +65,7 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         return Err("default window icon missing; tray would have no visible entry".into());
     }
 
-    builder
+    let tray = builder
         .on_menu_event(|app, event| {
             if event.id().as_ref() == QUIT_MENU_ID {
                 append_log("exit requested via tray menu");
@@ -69,19 +73,43 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 app.exit(0);
             }
         })
-        .on_tray_icon_event(|_tray, event| {
-            // 空壳阶段不响应托盘点击：不显示主窗、不做任何窗口动作。
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                append_log("tray left click ignored (empty shell)");
-            }
-        })
         .build(app)?;
-    Ok(())
+    Ok(tray)
+}
+
+/// 后台短期确认托盘图标真实注册：确认前绝不记「就绪」。
+///
+/// 在独立线程里每隔 TRAY_CONFIRM_INTERVAL 短查一次 `TrayIcon::rect()`。
+/// 锁定源码（tauri 2.13）中 rect() 经 run_item_main_thread 派发到主线程执行
+/// Shell_NotifyIconGetRect，查到（S_OK）才返回 Some——从后台线程调用安全，
+/// 且每次调用由 Tauri 自己切回主线程，本线程只做短等待，不阻塞 UI 线程。
+/// 状态判定全在 wm_core 的 TrayRegistrationWatch 纯逻辑里：
+/// 查到 → 记就绪并结束；宽限到期仍查不到 → 记失败并 exit(1)；
+/// 用户先从菜单退出时进程直接结束，本线程随进程终止，不影响正常退出。
+fn spawn_tray_registration_watcher(
+    tray: TrayIcon<tauri::Wry>,
+    app_handle: tauri::AppHandle<tauri::Wry>,
+) {
+    std::thread::spawn(move || {
+        let mut watch = wm_core::TrayRegistrationWatch::new(wm_core::TRAY_CONFIRM_TIMEOUT);
+        let started = Instant::now();
+        loop {
+            std::thread::sleep(wm_core::TRAY_CONFIRM_INTERVAL);
+            let registered = matches!(tray.rect(), Ok(Some(_)));
+            match watch.observe(started.elapsed(), registered) {
+                wm_core::TrayRegistrationState::Ready => {
+                    append_log("tray ready: registration confirmed");
+                    break;
+                }
+                wm_core::TrayRegistrationState::Failed => {
+                    append_log("tray registration not confirmed within timeout; exiting");
+                    app_handle.exit(1);
+                    break;
+                }
+                wm_core::TrayRegistrationState::Pending => {}
+            }
+        }
+    });
 }
 
 fn main() {
@@ -93,11 +121,16 @@ fn main() {
         .setup(|app| {
             // 托盘是空壳唯一的退出入口：初始化失败必须终止进程，
             // 绝不让一个没有托盘、没有窗口的进程留下来无人能退。
-            if let Err(error) = setup_tray(app) {
-                append_log(&format!("tray init failed, exiting: {error}"));
-                app.handle().exit(1);
-            } else {
-                append_log("started: tray ready, main window hidden");
+            match setup_tray(app) {
+                Ok(tray) => {
+                    // 仅表示构建完成；真实注册待后台确认（见 spawn_tray_registration_watcher）。
+                    append_log("tray built; awaiting registration confirmation");
+                    spawn_tray_registration_watcher(tray, app.handle().clone());
+                }
+                Err(error) => {
+                    append_log(&format!("tray init failed, exiting: {error}"));
+                    app.handle().exit(1);
+                }
             }
             Ok(())
         })
