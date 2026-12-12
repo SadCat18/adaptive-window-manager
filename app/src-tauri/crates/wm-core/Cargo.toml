@@ -1,0 +1,8 @@
+[package]
+name = "wm-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "纯逻辑层：不依赖平台 API，可单测"
+
+[dependencies]

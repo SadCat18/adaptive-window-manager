@@ -1,0 +1,18 @@
+body {
+  margin: 0;
+  background: var(--color-background);
+  color: var(--color-foreground);
+  font-size: var(--font-size-body);
+}
+
+.app-shell {
+  padding: var(--spacing-md);
+}
+
+.app-title {
+  font-size: var(--font-size-title);
+}
+
+.app-muted {
+  color: var(--color-muted);
+}

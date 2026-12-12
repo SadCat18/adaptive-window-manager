@@ -1,0 +1,181 @@
+// 发布版禁止控制台窗口：Windows GUI 子系统生效，调试输出走本机日志文件。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::RunEvent;
+
+/// 托盘“退出”菜单项 id，与菜单事件里比对的字符串保持一致。
+const QUIT_MENU_ID: &str = "quit";
+/// 托盘图标 id：后台确认只按这个静态 id 在主线程查图标，不持有图标本身。
+const TRAY_ID: &str = "adaptive-wm";
+/// 日志文件名（只追加，不存窗口标题、内容或截图）。
+const LOG_FILE_NAME: &str = "adaptive-wm.log";
+
+/// 本机日志路径：`%LOCALAPPDATA%\AdaptiveWM\logs\adaptive-wm.log`。
+/// 找不到 LOCALAPPDATA 时不写别处，直接跳过记录（规则：日志限本机该目录）。
+fn log_file_path() -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let mut path = wm_core::log_dir(&PathBuf::from(local_app_data));
+    path.push(LOG_FILE_NAME);
+    Some(path)
+}
+
+/// 追加一行带 Unix 秒时间戳的日志；目录不存在时创建。
+/// 写日志失败不影响程序运行（空壳的日志只是排查线索，不是安全网）。
+fn append_log(message: &str) {
+    let Some(path) = log_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "[{seconds}] {message}");
+    }
+}
+
+/// 在主线程建立托盘图标与中文退出菜单。
+/// 空壳只有“退出”一项：不接管热键、旧库、单实例、开机启动或任何窗口操作。
+/// 注意：build 成功不等于图标已注册（tray-icon 0.27 在 NIM_ADD 失败时仍返回 Ok），
+/// 真实注册须在主线程闭包内查 TrayIcon::rect() 复核后才记就绪（见
+/// tray_registration_confirmed）。本函数返回后不再交出图标句柄。
+fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let quit_item = MenuItem::with_id(app, QUIT_MENU_ID, "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .menu(&menu)
+        .tooltip("自适应窗口管理器")
+        // 显式关闭左键弹菜单：空壳左键不做事，菜单只由右键打开（默认左键也会弹，易误解）。
+        .show_menu_on_left_click(false);
+    // 图标复用打包时嵌入的应用图标（scripts/assets/app.ico 的副本，见 icons/icon.ico）。
+    // 没有图标就等于没有托盘入口，空壳将无处退出，所以直接报错交由调用方终止进程。
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    } else {
+        return Err("default window icon missing; tray would have no visible entry".into());
+    }
+
+    // build 返回的句柄在此（setup 所在的主线程）随语句结束析构；
+    // 注册进 Tauri 资源表的那一份由框架持有，之后所有查找/克隆/析构只许在主线程发生。
+    builder
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == QUIT_MENU_ID {
+                append_log("exit requested via tray menu");
+                // app.exit 立即走 Tauri 退出流程，RunEvent::Exit 里再记一行完成日志。
+                app.exit(0);
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+/// 在主线程查一次托盘是否真实注册，只回传布尔状态。
+///
+/// 线程边界（锁定源码 tauri 2.13 / tray-icon 0.27 核实）：Tauri 的 TrayIcon
+/// 克隆会克隆内层 `Rc<RefCell<…>>`（非原子引用计数），且其 rect() 派发宏在
+/// 调用线程先 clone 再投递主线程——若由后台线程持有/克隆/析构图标副本，可能与
+/// 主线程的资源表清理交错成数据竞争。所以后台线程绝不持有、查找、clone 或
+/// drop 任何 TrayIcon：本函数把 `tray_by_id` 与 `rect()` 全部放进
+/// `run_on_main_thread` 闭包，在主线程内执行（含临时副本的析构），
+/// 只把布尔结果经通道送回后台。在主线程上调用 rect() 也不会自等死锁：
+/// 运行时在主线程调用 run_on_main_thread 是内联执行的。
+/// 派发失败（主线程已不可用/正在退出）或有限等待超时都记「未确认」，
+/// 交由上层状态机按总宽限判定；等待用 recv_timeout，绝不无限等。
+fn tray_registration_confirmed(app_handle: &tauri::AppHandle<tauri::Wry>) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task_handle = app_handle.clone();
+    let dispatched = app_handle.run_on_main_thread(move || {
+        let registered = task_handle
+            .tray_by_id(TRAY_ID)
+            .map(|tray| matches!(tray.rect(), Ok(Some(_))))
+            .unwrap_or(false);
+        let _ = tx.send(registered);
+    });
+    dispatched.is_ok()
+        && rx
+            .recv_timeout(wm_core::TRAY_CONFIRM_INTERVAL)
+            .unwrap_or(false)
+}
+
+/// 后台短期确认托盘图标真实注册：确认前绝不记「就绪」。
+///
+/// 本函数的签名只接收 AppHandle（线程安全），刻意不接收、不返回 TrayIcon，
+/// 从类型上禁止后台线程碰图标句柄；图标 id 是静态常量。
+/// 在独立线程里每隔 TRAY_CONFIRM_INTERVAL 调 tray_registration_confirmed 短查。
+/// 状态判定全在 wm_core 的 TrayRegistrationWatch 纯逻辑里：
+/// 查到 → 记就绪并结束；宽限到期仍查不到 → 记失败并 exit(1)；
+/// 用户先从菜单退出时进程直接结束，本线程随进程终止，不影响正常退出。
+fn spawn_tray_registration_watcher(app_handle: tauri::AppHandle<tauri::Wry>) {
+    std::thread::spawn(move || {
+        let mut watch = wm_core::TrayRegistrationWatch::new(wm_core::TRAY_CONFIRM_TIMEOUT);
+        let started = Instant::now();
+        loop {
+            std::thread::sleep(wm_core::TRAY_CONFIRM_INTERVAL);
+            let registered = tray_registration_confirmed(&app_handle);
+            match watch.observe(started.elapsed(), registered) {
+                wm_core::TrayRegistrationState::Ready => {
+                    append_log("tray ready: registration confirmed");
+                    break;
+                }
+                wm_core::TrayRegistrationState::Failed => {
+                    append_log("tray registration not confirmed within timeout; exiting");
+                    app_handle.exit(1);
+                    break;
+                }
+                wm_core::TrayRegistrationState::Pending => {}
+            }
+        }
+    });
+}
+
+fn main() {
+    // 入口第一件事：DPI 每显示器 V2（必须赶在任何窗口/WebView 创建之前）。
+    let dpi_hresult = wm_win::ensure_per_monitor_v2_aware();
+    append_log(&format!("starting (dpi_hresult={dpi_hresult})"));
+
+    let app = match tauri::Builder::default()
+        .setup(|app| {
+            // 托盘是空壳唯一的退出入口：初始化失败必须终止进程，
+            // 绝不让一个没有托盘、没有窗口的进程留下来无人能退。
+            match setup_tray(app) {
+                Ok(()) => {
+                    // 仅表示构建完成；真实注册待后台确认（见 spawn_tray_registration_watcher）。
+                    // 后台只交出 AppHandle，不交图标句柄（线程边界见该函数注释）。
+                    append_log("tray built; awaiting registration confirmation");
+                    spawn_tray_registration_watcher(app.handle().clone());
+                }
+                Err(error) => {
+                    append_log(&format!("tray init failed, exiting: {error}"));
+                    app.handle().exit(1);
+                }
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+    {
+        Ok(app) => app,
+        Err(error) => {
+            append_log(&format!("init failed: {error}"));
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|_app_handle, event| {
+        if let RunEvent::Exit = event {
+            append_log("exited");
+        }
+    });
+}
