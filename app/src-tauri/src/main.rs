@@ -7,11 +7,13 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{TrayIcon, TrayIconBuilder};
+use tauri::tray::TrayIconBuilder;
 use tauri::RunEvent;
 
 /// 托盘“退出”菜单项 id，与菜单事件里比对的字符串保持一致。
 const QUIT_MENU_ID: &str = "quit";
+/// 托盘图标 id：后台确认只按这个静态 id 在主线程查图标，不持有图标本身。
+const TRAY_ID: &str = "adaptive-wm";
 /// 日志文件名（只追加，不存窗口标题、内容或截图）。
 const LOG_FILE_NAME: &str = "adaptive-wm.log";
 
@@ -44,15 +46,16 @@ fn append_log(message: &str) {
     }
 }
 
-/// 建立托盘图标与中文退出菜单，并返回托盘句柄供后台确认注册。
+/// 在主线程建立托盘图标与中文退出菜单。
 /// 空壳只有“退出”一项：不接管热键、旧库、单实例、开机启动或任何窗口操作。
 /// 注意：build 成功不等于图标已注册（tray-icon 0.27 在 NIM_ADD 失败时仍返回 Ok），
-/// 真实注册须由后台确认线程用 TrayIcon::rect() 复核后才记就绪。
-fn setup_tray(app: &tauri::App) -> Result<TrayIcon<tauri::Wry>, Box<dyn std::error::Error>> {
+/// 真实注册须在主线程闭包内查 TrayIcon::rect() 复核后才记就绪（见
+/// tray_registration_confirmed）。本函数返回后不再交出图标句柄。
+fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let quit_item = MenuItem::with_id(app, QUIT_MENU_ID, "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&quit_item])?;
 
-    let mut builder = TrayIconBuilder::with_id("adaptive-wm")
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip("自适应窗口管理器")
         // 显式关闭左键弹菜单：空壳左键不做事，菜单只由右键打开（默认左键也会弹，易误解）。
@@ -65,7 +68,9 @@ fn setup_tray(app: &tauri::App) -> Result<TrayIcon<tauri::Wry>, Box<dyn std::err
         return Err("default window icon missing; tray would have no visible entry".into());
     }
 
-    let tray = builder
+    // build 返回的句柄在此（setup 所在的主线程）随语句结束析构；
+    // 注册进 Tauri 资源表的那一份由框架持有，之后所有查找/克隆/析构只许在主线程发生。
+    builder
         .on_menu_event(|app, event| {
             if event.id().as_ref() == QUIT_MENU_ID {
                 append_log("exit requested via tray menu");
@@ -74,28 +79,52 @@ fn setup_tray(app: &tauri::App) -> Result<TrayIcon<tauri::Wry>, Box<dyn std::err
             }
         })
         .build(app)?;
-    Ok(tray)
+    Ok(())
+}
+
+/// 在主线程查一次托盘是否真实注册，只回传布尔状态。
+///
+/// 线程边界（锁定源码 tauri 2.13 / tray-icon 0.27 核实）：Tauri 的 TrayIcon
+/// 克隆会克隆内层 `Rc<RefCell<…>>`（非原子引用计数），且其 rect() 派发宏在
+/// 调用线程先 clone 再投递主线程——若由后台线程持有/克隆/析构图标副本，可能与
+/// 主线程的资源表清理交错成数据竞争。所以后台线程绝不持有、查找、clone 或
+/// drop 任何 TrayIcon：本函数把 `tray_by_id` 与 `rect()` 全部放进
+/// `run_on_main_thread` 闭包，在主线程内执行（含临时副本的析构），
+/// 只把布尔结果经通道送回后台。在主线程上调用 rect() 也不会自等死锁：
+/// 运行时在主线程调用 run_on_main_thread 是内联执行的。
+/// 派发失败（主线程已不可用/正在退出）或有限等待超时都记「未确认」，
+/// 交由上层状态机按总宽限判定；等待用 recv_timeout，绝不无限等。
+fn tray_registration_confirmed(app_handle: &tauri::AppHandle<tauri::Wry>) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task_handle = app_handle.clone();
+    let dispatched = app_handle.run_on_main_thread(move || {
+        let registered = task_handle
+            .tray_by_id(TRAY_ID)
+            .map(|tray| matches!(tray.rect(), Ok(Some(_))))
+            .unwrap_or(false);
+        let _ = tx.send(registered);
+    });
+    dispatched.is_ok()
+        && rx
+            .recv_timeout(wm_core::TRAY_CONFIRM_INTERVAL)
+            .unwrap_or(false)
 }
 
 /// 后台短期确认托盘图标真实注册：确认前绝不记「就绪」。
 ///
-/// 在独立线程里每隔 TRAY_CONFIRM_INTERVAL 短查一次 `TrayIcon::rect()`。
-/// 锁定源码（tauri 2.13）中 rect() 经 run_item_main_thread 派发到主线程执行
-/// Shell_NotifyIconGetRect，查到（S_OK）才返回 Some——从后台线程调用安全，
-/// 且每次调用由 Tauri 自己切回主线程，本线程只做短等待，不阻塞 UI 线程。
+/// 本函数的签名只接收 AppHandle（线程安全），刻意不接收、不返回 TrayIcon，
+/// 从类型上禁止后台线程碰图标句柄；图标 id 是静态常量。
+/// 在独立线程里每隔 TRAY_CONFIRM_INTERVAL 调 tray_registration_confirmed 短查。
 /// 状态判定全在 wm_core 的 TrayRegistrationWatch 纯逻辑里：
 /// 查到 → 记就绪并结束；宽限到期仍查不到 → 记失败并 exit(1)；
 /// 用户先从菜单退出时进程直接结束，本线程随进程终止，不影响正常退出。
-fn spawn_tray_registration_watcher(
-    tray: TrayIcon<tauri::Wry>,
-    app_handle: tauri::AppHandle<tauri::Wry>,
-) {
+fn spawn_tray_registration_watcher(app_handle: tauri::AppHandle<tauri::Wry>) {
     std::thread::spawn(move || {
         let mut watch = wm_core::TrayRegistrationWatch::new(wm_core::TRAY_CONFIRM_TIMEOUT);
         let started = Instant::now();
         loop {
             std::thread::sleep(wm_core::TRAY_CONFIRM_INTERVAL);
-            let registered = matches!(tray.rect(), Ok(Some(_)));
+            let registered = tray_registration_confirmed(&app_handle);
             match watch.observe(started.elapsed(), registered) {
                 wm_core::TrayRegistrationState::Ready => {
                     append_log("tray ready: registration confirmed");
@@ -122,10 +151,11 @@ fn main() {
             // 托盘是空壳唯一的退出入口：初始化失败必须终止进程，
             // 绝不让一个没有托盘、没有窗口的进程留下来无人能退。
             match setup_tray(app) {
-                Ok(tray) => {
+                Ok(()) => {
                     // 仅表示构建完成；真实注册待后台确认（见 spawn_tray_registration_watcher）。
+                    // 后台只交出 AppHandle，不交图标句柄（线程边界见该函数注释）。
                     append_log("tray built; awaiting registration confirmation");
-                    spawn_tray_registration_watcher(tray, app.handle().clone());
+                    spawn_tray_registration_watcher(app.handle().clone());
                 }
                 Err(error) => {
                     append_log(&format!("tray init failed, exiting: {error}"));

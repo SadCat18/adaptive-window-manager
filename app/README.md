@@ -74,11 +74,14 @@ Rust：`tauri`（`tray-icon` 功能，开托盘）为外壳；`windows` crate �
 托盘「构建成功」不等于图标已注册：tray-icon 0.27 在 Windows 上
 `Shell_NotifyIcon(NIM_ADD)` 失败（任务栏未就绪）时仍返回 Ok。所以构建后
 只记 `tray built; awaiting registration confirmation`，再由后台线程每
-250 ms 用 `TrayIcon::rect()`（Tauri 内部派发回主线程执行
-`Shell_NotifyIconGetRect`）短查，判定逻辑在 wm-core 的
-`TrayRegistrationWatch`：查到才记 `tray ready: registration confirmed`；
-5 秒宽限到期仍查不到则记失败并 `exit(1)`。后台检查不阻塞 UI 线程，
-用户先点菜单退出时进程直接结束、不受影响。左键菜单已显式关闭
+250 ms 短查一次，判定逻辑在 wm-core 的 `TrayRegistrationWatch`：
+查到才记 `tray ready: registration confirmed`；5 秒宽限到期仍查不到则记
+失败并 `exit(1)`。后台线程不持有、不查找、不克隆、不析构任何托盘图标句柄
+（Tauri 图标克隆涉及内层非原子引用计数，与主线程清理交错有风险）：它只
+持有 AppHandle 与静态托盘 id，每次把“按 id 找图标并执行
+`Shell_NotifyIconGetRect`”放进主线程闭包完成，只回传布尔结果；派发失败
+或有限等待超时都按未确认计。后台检查不阻塞 UI 线程，用户先点菜单退出时
+进程直接结束、不受影响。左键菜单已显式关闭
 （`show_menu_on_left_click(false)`），菜单只由右键打开，左键点击不记日志。
 主窗口 `create: false`：WebView 不再于 Ready 阶段先于 setup 创建而 panic
 绕过日志；前端仍完整构建、资产留作离线资源，进入对应里程碑后，坞和舞台
