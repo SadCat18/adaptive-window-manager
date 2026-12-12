@@ -60,7 +60,10 @@ def export() -> None:
 
 
 def test_original_fake_api_against_shared_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
-    for case in json.loads(FIXTURE.read_text(encoding="utf-8")):
+    cases = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    # 排序后比较完整列表，避免漏组或重复时循环仍然通过。
+    assert sorted(case["name"] for case in cases) == sorted(test.__name__ for test in CASES)
+    for case in cases:
         libs = old._FakeWin32Libs()
         monkeypatch.setattr(winapi, "_LIBS", libs)
 

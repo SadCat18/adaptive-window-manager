@@ -14,7 +14,19 @@ fn rect(v: &Value) -> Rect {
 #[test]
 fn shared_python_fixtures() {
     let cases: Value = serde_json::from_str(include_str!("fixtures/frame_geometry.json")).unwrap();
-    for case in cases.as_array().unwrap() {
+    let cases = cases.as_array().unwrap();
+    // 单独运行 Rust 测试时也要拒绝空集、缺失和重复的对拍样例。
+    let mut names: Vec<_> = cases.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "test_set_window_rect_asymmetric_high_dpi_margins",
+            "test_set_window_rect_falls_back_when_dwm_fails",
+            "test_set_window_rect_shadow_margin_compensation",
+        ]
+    );
+    for case in cases {
         let list = |name: &str| -> Vec<i32> {
             case[name]
                 .as_array()
@@ -51,6 +63,31 @@ fn shared_python_fixtures() {
         );
     }
 }
+
+#[test]
+fn compensation_rejects_right_edge_and_width_overflow() {
+    let margins = FrameMargins {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 0,
+    };
+    // 第一组只有右边界越界，第二组右边界仍合法但宽度越界。
+    for (x, width) in [(i32::MAX - 1, 1), (i32::MIN, i32::MAX)] {
+        let target = Rect {
+            x,
+            y: 0,
+            width,
+            height: 1,
+        };
+        assert_eq!(
+            outer_for_visible(target, margins),
+            Err(GeometryError::Overflow),
+            "{target:?}"
+        );
+    }
+}
+
 #[test]
 fn signed_and_boundaries() {
     let outer = Rect {
