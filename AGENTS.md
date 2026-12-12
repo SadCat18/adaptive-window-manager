@@ -6,7 +6,7 @@
 
 按一个快捷键，当前窗口变成“内容刚好装下、面积尽量小”的尺寸，结果按应用缓存，下次 100 ms 内恢复。先做能力 A（单窗口），能力 B（多窗口 + 本地视觉模型排布）只做预研。
 
-> `docs/archive/v0.1-capability-a/smart_window_layout_handoff.md` 是更早的一版规格，里面的工程坑点和撤销栈设计已吸收进本仓库的任务文件。两者冲突时（例如快捷键、目录结构、依赖选型），**以 `AGENTS.md`、`docs/plan.md` 和 `docs/tasks/` 为准**。
+> `docs/archive/v0.1-capability-a/smart_window_layout_handoff.md` 是更早的一版规格，里面的工程坑点和撤销栈设计已吸收进本仓库的任务文件。两者冲突时（例如快捷键、目录结构、依赖选型），**以 `AGENTS.md`、`docs/current/plan.md` 和 `docs/tasks/` 为准**。
 
 ## 最重要的 8 条（先看这里）
 

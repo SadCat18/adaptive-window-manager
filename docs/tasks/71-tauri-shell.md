@@ -13,7 +13,7 @@
 
 在 app/ 执行 `npm ci`、`npm run lint`、`npm test`、`npm run build`，在 app/src-tauri/ 执行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`。回 app/ 执行 `npm run tauri -- build --bundles nsis`。报告实际测试数，零用例明确标出。失败附最小复现。
 
-- [ ] Windows 仅启动本次 release exe，记录 PID 和时间，确认出现托盘、无可见主窗、无控制台。
+- [ ] M0 仅限隔离验收，不交付日常使用。共享互斥量由 M1 实现。在此之前每次启动先只读确认旧版互斥量 `Local\AdaptiveWindowManager_SingleInstance` 不存在且无其他实例，若已运行或无法确认则停止本项、上报未验，不结束旧版。Windows 仅启动本次 release exe，记录 PID 和时间，确认出现托盘、无可见主窗、无控制台。
 - [ ] 通过托盘菜单正常退出，核对退出码、托盘移除、进程树无残留及日志。再启动并退出一次。强杀不能算通过。
 - [ ] 保持已有窗口、旧版和用户数据不变。涉及夹具或性能测量按迁移计划持锁，主管按统一脚本记录里程碑内存。
 - [ ] 回报提交 SHA、文件清单、每条命令结果、未验项，交独立复核后才提 PR。
