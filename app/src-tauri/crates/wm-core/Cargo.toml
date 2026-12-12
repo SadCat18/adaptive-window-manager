@@ -6,3 +6,6 @@ rust-version.workspace = true
 description = "纯逻辑层：不依赖平台 API，可单测"
 
 [dependencies]
+
+[dev-dependencies]
+serde_json = "=1.0.157"

@@ -145,3 +145,6 @@ mod tests {
         );
     }
 }
+
+/// 可见边框补偿的纯几何。
+pub mod frame_geometry;
