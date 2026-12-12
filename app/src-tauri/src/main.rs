@@ -47,7 +47,7 @@ fn append_log(message: &str) {
 }
 
 /// 在主线程建立托盘图标与中文退出菜单。
-/// 空壳只有“退出”一项：不接管热键、旧库、单实例、开机启动或任何窗口操作。
+/// 空壳只有“退出”一项：不接管热键、旧库、开机启动或任何窗口操作。
 /// 注意：build 成功不等于图标已注册（tray-icon 0.27 在 NIM_ADD 失败时仍返回 Ok），
 /// 真实注册须在主线程闭包内查 TrayIcon::rect() 复核后才记就绪（见
 /// tray_registration_confirmed）。本函数返回后不再交出图标句柄。
@@ -144,8 +144,50 @@ fn spawn_tray_registration_watcher(app_handle: tauri::AppHandle<tauri::Wry>) {
 fn main() {
     // 入口第一件事：DPI 每显示器 V2（必须赶在任何窗口/WebView 创建之前）。
     let dpi_hresult = wm_win::ensure_per_monitor_v2_aware();
-    append_log(&format!("starting (dpi_hresult={dpi_hresult})"));
+    let start_tray = || {
+        append_log(&format!("starting (dpi_hresult={dpi_hresult})"));
+        run_tray()
+    };
 
+    #[cfg(windows)]
+    let exit_code = run_with_single_instance(
+        wm_win::SingleInstanceGuard::acquire(),
+        append_log,
+        wm_win::show_running_instance_notice,
+        start_tray,
+    );
+    #[cfg(not(windows))]
+    let exit_code = start_tray();
+    std::process::exit(exit_code);
+}
+
+#[cfg(windows)]
+fn run_with_single_instance<E: std::fmt::Display>(
+    acquired: Result<Option<wm_win::SingleInstanceGuard>, E>,
+    mut log: impl FnMut(&str),
+    notify: impl FnOnce() -> Result<(), E>,
+    run: impl FnOnce() -> i32,
+) -> i32 {
+    match acquired {
+        // run 返回（含启动失败）后释放句柄，再由 main 按原退出码结束进程。
+        Ok(Some(_guard)) => run(),
+        Ok(None) => {
+            log("startup skipped: another instance is already running");
+            if let Err(error) = notify() {
+                log(&format!("MessageBoxW failed: {error}"));
+            }
+            0
+        }
+        Err(error) => {
+            log(&format!(
+                "single instance check failed (CreateMutexW): {error}"
+            ));
+            1
+        }
+    }
+}
+
+fn run_tray() -> i32 {
     let app = match tauri::Builder::default()
         .setup(|app| {
             // 托盘是空壳唯一的退出入口：初始化失败必须终止进程，
@@ -169,13 +211,56 @@ fn main() {
         Ok(app) => app,
         Err(error) => {
             append_log(&format!("init failed: {error}"));
-            std::process::exit(1);
+            return 1;
         }
     };
 
-    app.run(|_app_handle, event| {
+    // run 会直接结束进程。run_return 保留退出回调并让外层的守卫完成析构。
+    app.run_return(|_app_handle, event| {
         if let RunEvent::Exit = event {
             append_log("exited");
         }
-    });
+    })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::run_with_single_instance;
+
+    #[test]
+    fn duplicate_notifies_and_exits_before_starting_tauri() {
+        let mut messages = Vec::new();
+        let mut notified = false;
+        let code = run_with_single_instance(
+            Ok(None),
+            |message| messages.push(message.to_owned()),
+            || {
+                notified = true;
+                Ok::<(), &str>(())
+            },
+            || panic!("重复实例不应进入 Tauri 启动流程"),
+        );
+        assert_eq!(code, 0);
+        assert!(notified);
+        assert_eq!(
+            messages,
+            ["startup skipped: another instance is already running"]
+        );
+    }
+
+    #[test]
+    fn api_error_logs_and_fails_before_starting_tauri() {
+        let mut messages = Vec::new();
+        let code = run_with_single_instance(
+            Err("测试错误 (0x80070006)"),
+            |message| messages.push(message.to_owned()),
+            || panic!("API 错误不应显示重复实例提示"),
+            || panic!("互斥量创建失败不应进入 Tauri 启动流程"),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            messages,
+            ["single instance check failed (CreateMutexW): 测试错误 (0x80070006)"]
+        );
+    }
 }
