@@ -1,0 +1,10 @@
+[package]
+name = "wm-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Windows 适配层：Win32/DWM/UIA/WGC 封装（后续里程碑扩展）"
+
+[target.'cfg(windows)'.dependencies]
+# 仅取 HiDpi 功能组：空壳只需要设置 DPI 感知上下文，避免引入整包 COM 等重功能。
+windows = { version = "0.58", features = ["Win32_UI_HiDpi"] }

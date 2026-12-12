@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "最小权限：空壳前端不调用任何 Tauri 命令，故不授予 core/app 之外的权限",
+  "windows": ["main"],
+  "permissions": []
+}

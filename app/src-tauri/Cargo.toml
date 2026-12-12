@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = ["crates/wm-core", "crates/wm-win"]
+
+[workspace.package]
+# 应用初始版本：须与 app/package.json、app/src-tauri/tauri.conf.json 三处一致。
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.77"
+
+[package]
+name = "adaptive-wm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "自适应窗口管理器（Tauri 2 托盘空壳）"
+
+# 可执行名沿用旧版 AdaptiveWM.exe，方便主管验收脚本按 release 路径定位。
+[[bin]]
+name = "AdaptiveWM"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# tray-icon 为托盘菜单所需；其余能力留待里程碑按需引入，避免多余权限/依赖。
+tauri = { version = "2", features = ["tray-icon"] }
+wm-core = { path = "crates/wm-core" }
+wm-win = { path = "crates/wm-win" }
+
+[profile.release]
+# 发布版无控制台由 main.rs 的 windows_subsystem 保证；此处不动调试信息默认设置。
