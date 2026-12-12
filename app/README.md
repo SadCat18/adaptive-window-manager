@@ -9,8 +9,9 @@
 > 拒绝，验收期间旧版尝试启动也会因互斥量已存在而提示并退出。
 
 新版工程根目录，与旧版 Python（`src/wm/`）并存到退役为止。本任务只交付
-Windows 托盘空壳：启动后只有托盘图标和「退出」菜单，无控制台、不创建任何
-窗口（主窗口配置 `create: false`，前端只构建、留离线资产，不预创建 WebView）。
+Windows 托盘空壳：启动后只有托盘图标和「退出」菜单，无控制台、不创建主窗口
+或 WebView，只有托盘和框架内部消息窗口（主窗口配置 `create: false`，
+前端只构建、留离线资产）。
 热键、内建单实例、开机启动、窗口操作不在本任务（M1）；旧 Profile 库只读
 导入排期在 M3（能力 A）。
 
@@ -40,7 +41,7 @@ app/
   package.json          前端依赖与脚本（lint/test/build/tauri）
   vite.config.js        root 指向 ui/，产物 ui/dist
   ui/tokens.ts          颜色/字号/间距令牌（禁止组件层写字面量）
-  ui/src/               React + TypeScript 最小入口（窗口不创建，仅构建资产）
+  ui/src/               React + TypeScript 最小入口（不创建主窗口或 WebView，仅构建资产）
   src-tauri/            Cargo workspace
     src/main.rs         绑定层：托盘、中文退出菜单、注册确认、日志、退出清理
     crates/wm-core/     纯逻辑：目录拼法、托盘注册确认状态机，可单测
@@ -52,7 +53,9 @@ app/
 ## 依赖说明
 
 前端：`react`/`react-dom`（界面）、`vite` + `@vitejs/plugin-react`（构建）、
-`typescript` 与 `@types/react`/`@types/react-dom`/`@types/node`（类型，后者供配置测试读工程文件）、`eslint` + `typescript-eslint`（lint）、
+`typescript` 与 `@types/react`/`@types/react-dom`（类型）、
+`@types/node`（开发期类型，仅供前端配置回归测试读取 Node 文件与路径，
+不随运行时引入）、`eslint` + `typescript-eslint`（lint）、
 `vitest` + `jsdom` + `@testing-library/react`（入口冒烟单测）、
 `@tauri-apps/cli`（构建/打包）。未引入 `@tauri-apps/api`：空壳前端不调用
 Tauri 命令，后续里程碑真要用事件/命令返回时再加。
@@ -78,7 +81,8 @@ Rust：`tauri`（`tray-icon` 功能，开托盘）为外壳；`windows` crate �
 用户先点菜单退出时进程直接结束、不受影响。左键菜单已显式关闭
 （`show_menu_on_left_click(false)`），菜单只由右键打开，左键点击不记日志。
 主窗口 `create: false`：WebView 不再于 Ready 阶段先于 setup 创建而 panic
-绕过日志；前端仍完整构建、资产留作离线资源，M2 再按需创建舞台/坞窗口。
+绕过日志；前端仍完整构建、资产留作离线资源，进入对应里程碑后，坞和舞台
+窗口按迁移计划在启动时预热。
 
 启动、托盘构建/确认/失败、初始化错误同样写日志。日志只追加到
 `%LOCALAPPDATA%\AdaptiveWM\logs\adaptive-wm.log`，
