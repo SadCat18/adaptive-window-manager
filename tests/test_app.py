@@ -583,6 +583,28 @@ def test_fit_handles_elevated_window_access_denied(
     controller.shutdown()
 
 
+def test_fit_access_denied_discards_undo_entry(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """一键适配被权限拒绝后不能留下空撤销记录，否则按一次撤销等于什么都没做。"""
+    controller, store, undo_stack, _tray, _hotkeys, _messages, _quit = _build_controller(qapp)
+    win = _make_win(hwnd=0x2204, process_name="msedge.exe", title="Edge")
+    store.put(_make_profile(win, width=1200, height=800))
+
+    monkeypatch.setattr(winapi, "get_foreground_window", lambda: win)
+
+    def _raise_denied(hwnd: int, _rect: Rect) -> None:
+        raise WindowAccessDenied(hwnd)
+
+    monkeypatch.setattr(winapi, "set_window_rect", _raise_denied)
+
+    # 这里刻意不替换 push：要验证的就是“真的压进去过，失败后又被丢掉了”
+    assert controller.fit_foreground() is False
+    assert len(undo_stack) == 0
+    controller.shutdown()
+
+
 def test_save_foreground_writes_manual_profile_and_shows_bubble(
     qapp: QApplication,
     monkeypatch: pytest.MonkeyPatch,

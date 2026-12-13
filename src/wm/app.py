@@ -1189,8 +1189,10 @@ class AppController:
         old_rect = win.rect
         try:
             winapi.set_window_rect(win.hwnd, target_rect)
-            _play_moves([(old_rect, target_rect)])
         except WindowAccessDenied:
+            # 窗口没被改动：刚压入的快照必须丢弃，否则撤销栈顶会留下一条“空记录”，
+            # 用户按撤销会看到“已撤销上一步窗口调整”而窗口纹丝不动，还得再按一次
+            self._undo_stack.discard_top()
             elapsed_ms = (time.perf_counter() - started_at) * 1000.0
             logger.warning(
                 "一键适配被权限拒绝（可能为提权窗口）: %s (hwnd=0x%X), 耗时 %.2f ms",
@@ -1205,6 +1207,7 @@ class AppController:
             )
             return False
         except (OSError, ValueError) as exc:
+            self._undo_stack.discard_top()
             elapsed_ms = (time.perf_counter() - started_at) * 1000.0
             logger.warning(
                 "一键适配执行失败: %s (hwnd=0x%X), 耗时 %.2f ms, 错误: %s",
@@ -1217,6 +1220,10 @@ class AppController:
                 APP_NAME, f"调整「{friendly}」失败，请稍后重试", kind=NotifyKind.ERROR
             )
             return False
+
+        # 幻影动画放在成功路径上：窗口已经动过了，撤销快照必须保留；
+        # 动画本身出问题也不能把上面那段 try 的失败语义搅混
+        _play_moves([(old_rect, target_rect)])
 
         elapsed_ms = (time.perf_counter() - started_at) * 1000.0
         logger.info(
