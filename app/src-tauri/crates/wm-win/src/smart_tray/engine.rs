@@ -58,6 +58,7 @@ enum Message {
     Choices,
     Choose(Option<usize>),
     Toggle(String, bool),
+    CheckMinimum(bool),
     Fit { raw: usize, less_resize: bool },
     Select(usize),
     Confirm(bool),
@@ -135,6 +136,7 @@ impl Controller {
                     root,
                     path,
                     paused: !layouts.is_empty(),
+                    check_minimum: false,
                     choices: Vec::new(),
                     layouts,
                     active: HashMap::new(),
@@ -189,6 +191,10 @@ impl Controller {
     pub fn fit(&self, raw: usize, less_resize: bool) {
         self.send(Message::Fit { raw, less_resize });
     }
+    pub fn check_minimum(&self, enabled: bool) {
+        // 和暂停一样，开关变化立即使在途操作失效，排队动作不能沿用旧选择。
+        self.send(Message::CheckMinimum(enabled));
+    }
     pub fn select(&self, raw: usize) {
         self.send(Message::Select(raw));
     }
@@ -224,6 +230,7 @@ struct State {
     path: PathBuf,
     layouts: Vec<Rule>,
     paused: bool,
+    check_minimum: bool,
     choices: Vec<Target>,
     active: HashMap<String, u64>,
     undo: HashMap<ObservedWindow, Undo>,
@@ -430,6 +437,7 @@ impl State {
                 let result = self.fit(raw, less_resize);
                 (self.notify)(Notice::FitDone(result));
             }
+            Message::CheckMinimum(enabled) => self.check_minimum = enabled,
             Message::Undo(raw) => {
                 if let Err(msg) = self.restore(raw) {
                     (self.notify)(Notice::UndoFailed(msg))

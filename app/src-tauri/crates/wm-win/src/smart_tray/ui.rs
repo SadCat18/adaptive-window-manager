@@ -1,4 +1,6 @@
 //! 托盘和应用管理。只注册显式快捷操作，不监视打字。自动动作只更新面板，不弹窗或抢焦点。
+mod options;
+
 use super::{
     engine::{Controller, Notice, Trial},
     feedback, key_page,
@@ -6,6 +8,7 @@ use super::{
     tray,
 };
 use crate::{ensure_and_verify_pm_v2, SingleInstanceGuard};
+pub(super) use options::{CHECK_MINIMUM, LESS_RESIZE};
 use std::{
     cell::{Cell, RefCell},
     sync::mpsc::{self, Receiver},
@@ -29,7 +32,6 @@ const EXIT: i32 = 204;
 const ADD: i32 = 206;
 const ITEM: i32 = 207;
 const TRAY: i32 = 208;
-pub(super) const LESS_RESIZE: i32 = 210;
 type Row = (String, String, bool);
 pub(super) const STATUS: i32 = 205;
 const UPDATE: u32 = WM_APP + 10;
@@ -157,20 +159,13 @@ unsafe fn open() -> Result<(), &'static str> {
     button("暂停全部", TOGGLE, [488, 20, 124, 36])?;
     label(INTRO, COMPARISON, [28, 56, 584, 52], body)?;
     label("应用管理", 3, [28, 117, 100, 26], body)?;
-    child(
-        w!("BUTTON"),
-        "试调时少改宽高（仅本次运行）",
-        LESS_RESIZE,
-        [134, 108, 320, 36],
-        WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-        body,
-    )?;
+    options::setup(child, body)?;
     button("添加应用…", ADD, [466, 108, 146, 36])?;
     child(
         w!("LISTBOX"),
         "",
         LIST,
-        [28, 154, 584, 126],
+        [28, 186, 584, 94],
         WS_TABSTOP
             | WS_BORDER
             | WS_VSCROLL
@@ -419,11 +414,6 @@ unsafe fn receipt(hwnd: HWND, msg: &str) {
     }
 }
 
-// 原生复选框自己保管勾选状态。仅接受 BST_CHECKED，不读写设置文件。
-unsafe fn less_resize(hwnd: HWND) -> bool {
-    SendDlgItemMessageW(hwnd, LESS_RESIZE, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
-}
-
 unsafe fn command(hwnd: HWND, id: i32) {
     if !key_page::available() && matches!(id, ADD | ITEM | TOGGLE) {
         tray::show(hwnd);
@@ -432,15 +422,6 @@ unsafe fn command(hwnd: HWND, id: i32) {
     }
     match id {
         key_page::OPEN | 300..=317 => key_page::command(hwnd, id),
-        LESS_RESIZE => text(
-            hwnd,
-            STATUS,
-            if less_resize(hwnd) {
-                "试调时尽量少改宽高。只看外框，无法确认内容完整。自动适配不变。"
-            } else {
-                "试调已恢复原建议。自动适配不变。"
-            },
-        ),
         ADD => {
             REQUEST.set(true);
             send(Controller::choices);
@@ -547,7 +528,7 @@ unsafe extern "system" fn proc(hwnd: HWND, event: u32, w: WPARAM, l: LPARAM) -> 
             }
             match action {
                 0 => {
-                    let less = less_resize(hwnd);
+                    let less = options::checked(hwnd, LESS_RESIZE);
                     send(|c| c.fit(raw, less));
                 }
                 1 => send(|c| c.select(raw)),
@@ -555,10 +536,15 @@ unsafe extern "system" fn proc(hwnd: HWND, event: u32, w: WPARAM, l: LPARAM) -> 
                 _ => REQUEST.set(false),
             }
         }
-        WM_COMMAND if !STOPPING.get() && !QUESTION.get() && l.0 != 0 => {
+        WM_COMMAND if !STOPPING.get() && l.0 != 0 => {
             let id = (w.0 & 0xffff) as i32;
             if GetDlgItem(hwnd, id).is_ok_and(|b| b.0 as isize == l.0) {
-                if id == LIST {
+                // 原生复选框已自行翻转。在途操作和确认框不能吞掉用户的取消。
+                if matches!(id, LESS_RESIZE | CHECK_MINIMUM) && w.0 >> 16 == 0 {
+                    options::changed(hwnd, id);
+                } else if QUESTION.get() {
+                    return LRESULT(0);
+                } else if id == LIST {
                     refresh_buttons(hwnd);
                 } else if w.0 >> 16 == 0
                     && (ready || matches!(id, EXIT | TRAY) || (id == TOGGLE && ACTIVE.get()))

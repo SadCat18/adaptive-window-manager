@@ -1,5 +1,8 @@
 //! 只允许操作已经核实的当前前台窗。窗口来源由现有观察线程确定，焦点本身不代表新窗。
-use super::rules::{self, coords, Layout};
+use super::{
+    minimum,
+    rules::{self, coords, Layout},
+};
 use crate::{
     process_privacy::{query_window_process_name, ProcessNameQuery},
     window_actions::{
@@ -24,7 +27,7 @@ use windows::Win32::{
         WindowsAndMessaging::*,
     },
 };
-use wm_core::frame_geometry::Rect;
+use wm_core::{auto_fit_policy::WaitInteractionState, frame_geometry::Rect};
 
 const INVALID: &str = "请切到未最大化、可调大小的普通主窗口。隐私或提权应用会跳过。";
 const STALE: &str = "窗口或显示器状态有变化，本次跳过。";
@@ -148,6 +151,36 @@ struct Gate<'a> {
     before: &'a Target,
     sent: Cell<bool>,
     input: u32,
+    checking: bool,
+}
+
+impl Gate<'_> {
+    fn still_active(&self) -> bool {
+        let p = self.permit;
+        p.timing.is_none_or(|(enabled, appeared, observed)| {
+            rules::fresh(enabled, appeared, observed, monotonic_ms())
+        }) && input_tick() == Some(self.input)
+            && foreground() == self.before.raw
+            && p.control.load(Ordering::Acquire) == p.generation
+    }
+
+    fn same_target(&self) -> bool {
+        let p = self.permit;
+        foreground() == self.before.raw
+            && current(self.before.raw, p.root, p.timing.is_some()).as_ref() == Ok(self.before)
+    }
+
+    // 询问本身也会执行目标应用的消息处理。先核同一代和输入，不提早标记为写入。
+    fn can_query(&self) -> bool {
+        let p = self.permit;
+        self.still_active()
+            && p.runtime.tracked_instance(self.before.snap.identity) == Ok(Some(p.instance))
+            && (p.timing.is_none()
+                || p.runtime.wait_interaction_state(&p.instance)
+                    == Ok(WaitInteractionState::NoInteraction))
+            && self.same_target()
+            && self.still_active()
+    }
 }
 
 impl WindowWriteLogger for Gate<'_> {
@@ -156,8 +189,8 @@ impl WindowWriteLogger for Gate<'_> {
         let p = self.permit;
         if self.sent.get()
             || *id != self.before.snap.identity
-            || foreground() != self.before.raw
-            || current(self.before.raw, p.root, p.timing.is_some()).as_ref() != Ok(self.before)
+            || !self.same_target()
+            || self.checking && !minimum::display_matches(self.before)
         {
             return false;
         }
@@ -172,12 +205,7 @@ impl WindowWriteLogger for Gate<'_> {
             }
             None
         };
-        if p.timing.is_some_and(|(enabled, appeared, observed)| {
-            !rules::fresh(enabled, appeared, observed, monotonic_ms())
-        }) || input_tick() != Some(self.input)
-            || foreground() != self.before.raw
-            || p.control.load(Ordering::Acquire) != p.generation
-        {
+        if !self.still_active() {
             return false;
         }
         if let Some(mark) = mark {
@@ -189,27 +217,38 @@ impl WindowWriteLogger for Gate<'_> {
 }
 
 pub enum Effect {
-    Skipped,
+    BelowMinimum,
+    Skipped(&'static str),
     Uncertain,
     Pending(Box<Target>),
     Changed(Box<Target>),
 }
 
-// 调用方在调用前保有完整快照。只发一次请求，回读不可靠时不做第二次猜测性写入。
+// 调用方在调用前保有完整快照。最多写一次，回读不可靠时不做第二次猜测性写入。
 impl Permit<'_> {
-    pub fn apply(&self, before: &Target, goal: Rect) -> Effect {
+    pub fn apply(&self, before: &Target, goal: Rect, check_minimum: bool) -> Effect {
+        const SKIP: &str = "窗口或输入状态变化，未确认调整。";
         let Some(input) = input_tick() else {
-            return Effect::Skipped;
+            return Effect::Skipped(SKIP);
         };
         let gate = Gate {
             permit: self,
             before,
             sent: Cell::new(false),
             input,
+            checking: minimum::requested(check_minimum, before.layout.rect(), goal),
         };
+        // 询问与正式写入共用同一输入时间戳，不能把查询期间的接管当成新的起点。
+        if gate.checking {
+            match minimum::allows(before, goal, || gate.can_query()) {
+                Ok(true) => (),
+                Ok(false) => return Effect::BelowMinimum,
+                Err(reason) => return Effect::Skipped(reason),
+            }
+        }
         let outcome = write_snapshot_rect_no_restore(&before.snap, goal, &gate);
         if !gate.sent.get() {
-            return Effect::Skipped;
+            return Effect::Skipped(SKIP);
         }
         // 优先留存与写入引擎即时回读完全一致的快照。用户立刻切换或最小化时，
         // 仍可在显式撤销时按同代、同状态复核。不能只按目标值猜测写入成功。
@@ -245,7 +284,7 @@ impl Permit<'_> {
             return uncertain();
         }
         if !rules::changed(before.layout.rect(), after.layout.rect()) {
-            return Effect::Skipped;
+            return Effect::Skipped(SKIP);
         }
         if after.layout.rect() != goal && outcome.actual() != Some(after.layout.rect()) {
             return uncertain();
