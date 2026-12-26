@@ -32,7 +32,7 @@ pub(super) fn setup(
         [134, 108, 320, 36],
     )?;
     option(
-        "试调和自动缩小前，向应用核对尺寸下限（仅本次运行）",
+        "缩小前向应用核对尺寸下限（仅本次，两项都选时试调可重算）",
         CHECK_MINIMUM,
         [28, 146, 584, 32],
     )
@@ -43,16 +43,19 @@ pub(super) unsafe fn checked(hwnd: HWND, id: i32) -> bool {
 }
 
 pub(super) unsafe fn changed(hwnd: HWND, id: i32) {
-    let enabled = checked(hwnd, id);
-    let hint = if id == CHECK_MINIMUM {
-        send(|c| c.check_minimum(enabled));
-        if enabled {
-            "仅在要缩小时询问一次。低于应用下限或核对失败就不调。无法保证内容完整。"
-        } else {
-            "已关闭尺寸下限核对。恢复按外框判断。"
-        }
-    } else if enabled {
+    let check = checked(hwnd, CHECK_MINIMUM);
+    let less = checked(hwnd, LESS_RESIZE);
+    if id == CHECK_MINIMUM {
+        send(|c| c.check_minimum(check));
+    }
+    let hint = if check && less {
+        "试调建议低于下限时，重算一次，有改善才调整。自动适配遇到下限仍保留原样。"
+    } else if check {
+        "仅在要缩小时询问一次。低于应用下限或核对失败就不调。无法保证内容完整。"
+    } else if less {
         "试调时尽量少改宽高。无法确认内容完整。自动适配不变。"
+    } else if id == CHECK_MINIMUM {
+        "已关闭尺寸下限核对。恢复按外框判断。"
     } else {
         "试调已恢复原建议。自动适配不变。"
     };
