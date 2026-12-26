@@ -7,6 +7,7 @@ mod feedback;
 mod key_page;
 mod keys;
 mod rules;
+mod signal;
 #[cfg(windows)]
 mod target;
 #[cfg(windows)]
