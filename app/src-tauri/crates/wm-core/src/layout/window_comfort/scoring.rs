@@ -63,6 +63,32 @@ pub(super) fn full_visual_score(size: Size, input: &ComfortInput) -> bool {
     ) == 2 * AXIS_POINTS + RATIO_POINTS + COVERAGE_POINTS
 }
 
+/// 有效宽、有效高、比例、覆盖率。试调逐项比较，避免一项的提高掩盖另一项的退步。
+pub(super) fn visual_scores(
+    size: Size,
+    work_area_size: Size,
+    dpi: u32,
+    density_bias: DensityBias,
+) -> [i32; 4] {
+    let lw = i64::from(px_to_logical(size.width, dpi));
+    let lh = i64::from(px_to_logical(size.height, dpi));
+    let work_area_px = (i64::from(work_area_size.width) * i64::from(work_area_size.height)).max(1);
+    let area_permille = (i64::from(size.width) * i64::from(size.height) * 1000) / work_area_px;
+
+    // 1. 逻辑有效尺寸：避免缩成窄条或过矮，也不鼓励无意义贴满。
+    let width_score = plateau_score(lw, 520, 1520, 520, AXIS_POINTS);
+    let height_score = plateau_score(lh, 380, 1080, 420, AXIS_POINTS);
+
+    // 2. 宽容的宽高比平台（0.70..=1.95 均属舒适区，避免把所有窗口拉成同一比例）。
+    let ratio_milli = (lw * 1000) / lh.max(1);
+    let ratio_score = plateau_score(ratio_milli, 700, 1950, 900, RATIO_POINTS);
+
+    // 3. 工作区留白与覆盖率平衡。
+    let (cov_lo, cov_hi) = coverage_plateau_permille(density_bias);
+    let coverage_score = plateau_score(area_permille, cov_lo, cov_hi, 380, COVERAGE_POINTS);
+    [width_score, height_score, ratio_score, coverage_score]
+}
+
 /// 尺寸舒适度纯评分（0..=1000，无应用名或单一固定比例假设）。
 fn score_size(
     size: Size,
@@ -71,23 +97,7 @@ fn score_size(
     active_preferred_band: Option<SizeBand>,
     preference: UserPreference,
 ) -> i32 {
-    let lw = i64::from(px_to_logical(size.width, dpi));
-    let lh = i64::from(px_to_logical(size.height, dpi));
-    let work_area_px = (i64::from(work_area_size.width) * i64::from(work_area_size.height)).max(1);
-    let area_permille = (i64::from(size.width) * i64::from(size.height) * 1000) / work_area_px;
-
-    // 1. 逻辑有效尺寸：避免缩成窄条或过矮，也不鼓励无意义贴满。
-    let logical_score = plateau_score(lw, 520, 1520, 520, AXIS_POINTS)
-        + plateau_score(lh, 380, 1080, 420, AXIS_POINTS);
-
-    // 2. 宽容的宽高比平台（0.70..=1.95 均属舒适区，避免把所有窗口拉成同一比例）。
-    let ratio_milli = (lw * 1000) / lh.max(1);
-    let ratio_score = plateau_score(ratio_milli, 700, 1950, 900, RATIO_POINTS);
-
-    // 3. 工作区留白与覆盖率平衡。
-    let (cov_lo, cov_hi) = coverage_plateau_permille(preference.density_bias);
-    let coverage_score = plateau_score(area_permille, cov_lo, cov_hi, 380, COVERAGE_POINTS);
-
+    let visual = visual_scores(size, work_area_size, dpi, preference.density_bias);
     // 两种依据独立计分。明确偏好不能覆盖硬约束，也不应因已有舒适区间而失效。
     let comfort_score = active_preferred_band.map_or(0, |band| {
         let dw = size
@@ -109,7 +119,7 @@ fn score_size(
         0
     };
 
-    logical_score + ratio_score + coverage_score + comfort_score + target_score
+    visual.iter().sum::<i32>() + comfort_score + target_score
 }
 
 /// 某尺寸在工作区内的规范舒适位置锚点（幂等不动点）。

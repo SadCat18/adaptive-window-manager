@@ -323,6 +323,35 @@ mod tests {
             dpi: 120,
         }
     }
+
+    #[test]
+    fn preserve_width_only_changes_opted_in_trial_and_comparison() {
+        let mut t = Layout {
+            dpi: 96,
+            area: [0, 0, 1200, 1872],
+            frame: [50, 136, 1100, 1600],
+            ..sample()
+        };
+        let original = rect([270, 228, 660, 1272]);
+        let trial = rect([50, 228, 1100, 1272]);
+        assert_eq!(suggest(&t), Ok(original));
+        assert_eq!(suggest_trial(&t, false), Ok(original));
+        assert_eq!(suggest_trial(&t, true), Ok(trial));
+        let rule = Rule::approved(&t, original);
+        let note = rule.comparison(&t, original).unwrap();
+        assert!(note.contains("少改宽高 1100 × 1272（超出授权）"));
+        assert!(rule.allows(&t, original) && !rule.allows(&t, trial));
+
+        // 贴边仍在工作区内。越界一像素则不再提供试调或对照。
+        t.frame[1] = 0;
+        assert_eq!(suggest_trial(&t, true), Ok(trial));
+        t.frame[1] = -1;
+        assert!(suggest(&t).is_err());
+        assert!(suggest_trial(&t, false).is_err());
+        assert!(suggest_trial(&t, true).is_err());
+        assert_eq!(rule.comparison(&t, original), None);
+    }
+
     #[test]
     fn only_explicit_trials_reduce_size_changes_on_adjacent_openings() {
         // #401 的两扇窗只差 1 px。若自动判断也改用试调建议，旧授权会只命中第一扇。
