@@ -4,6 +4,8 @@ use crate::smart_tray::target::{current, foreground, Effect, Permit};
 use crate::{window_actions::monotonic_ms, window_observation::ObservedWindow};
 use std::{sync::atomic::Ordering, thread};
 
+const TOO_SMALL: &str = "建议低于应用的尺寸下限，未调整。";
+
 impl State {
     pub(super) fn opened(&mut self, n: NewWindow) -> Result<(), &'static str> {
         let Some(&enabled) = self.active.get(&n.key) else {
@@ -40,16 +42,17 @@ impl State {
         let before = original.layout.clone();
         let status = if !rule.allows(&before, goal) {
             rule.skipped_resize_note(&before, goal)
+        } else if goal == before.rect() {
+            format!("{}   ·   没有明显改善，暂时保留原样。", before.name)
         } else {
-            let name = &before.name;
             match self.apply(
                 n.window,
                 original,
                 goal,
                 Some((enabled, n.appeared, n.observed)),
             )? {
-                Trial::Kept => format!("{name}   ·   没有明显改善，暂时保留原样。"),
-                Trial::Adjusted(result) => format!("{name}   ·   {result}"),
+                Some(result) => format!("{}   ·   {result}", before.name),
+                None => TOO_SMALL.to_owned(),
             }
         };
         // 写前复核、写入及回读均已结束。排队中有用户操作时不再追加对照。
@@ -78,20 +81,20 @@ impl State {
             .as_ref()
             .and_then(|w| w.tracked_instance(original.snap.identity).ok().flatten())
             .ok_or("无法确认这扇窗的身份，未调整。")?;
-        self.apply(instance, original, goal, None)
+        self.apply(instance, original, goal, None)?
+            .map(Trial::Adjusted)
+            .ok_or(TOO_SMALL)
     }
 
+    // 有效下限排除本次建议时返回 None，保留自动对照，但不留下撤销记录。
     fn apply(
         &mut self,
         instance: ObservedWindow,
         original: crate::smart_tray::target::Target,
         goal: wm_core::frame_geometry::Rect,
         timing: Option<(u64, u64, u64)>,
-    ) -> Result<Trial, &'static str> {
+    ) -> Result<Option<String>, &'static str> {
         let before = &original.layout;
-        if goal == before.rect() {
-            return Ok(Trial::Kept);
-        }
         if let Some(record) = self.undo.get(&instance) {
             if timing.is_some() || record.applied.as_ref() == Some(&original) {
                 return Err("这扇窗口已有一次调整，请先撤销。");
@@ -122,10 +125,14 @@ impl State {
             original,
             applied: None,
         });
-        match permit.apply(&entry.original, goal) {
-            Effect::Skipped => {
+        match permit.apply(&entry.original, goal, self.check_minimum) {
+            Effect::BelowMinimum => {
                 self.undo.remove(&instance);
-                Err("窗口或输入状态变化，未确认调整。")
+                Ok(None)
+            }
+            Effect::Skipped(reason) => {
+                self.undo.remove(&instance);
+                Err(reason)
             }
             Effect::Uncertain => {
                 self.undo.remove(&instance);
@@ -141,7 +148,7 @@ impl State {
                 if !exact {
                     return Err("应用只接受了部分调整，可在该窗口使用“撤销本窗”恢复。");
                 }
-                Ok(Trial::Adjusted(summary))
+                Ok(Some(summary))
             }
         }
     }
@@ -170,13 +177,14 @@ impl State {
             timing: None,
         };
         let goal = record.original.layout.rect();
-        match permit.apply(&now, goal) {
+        // 撤销只恢复已核实的原始快照，不询问、不替换目标。
+        match permit.apply(&now, goal, false) {
             Effect::Changed(after) if *after == record.original => {
                 self.undo.remove(&instance);
                 (self.notify)(Notice::Undone);
                 Ok(())
             }
-            Effect::Skipped => Err("未执行撤销。请确认当前窗口未改变，再试一次。"),
+            Effect::Skipped(_) => Err("未执行撤销。请确认当前窗口未改变，再试一次。"),
             _ => {
                 self.undo.remove(&instance);
                 Err("未确认完全恢复，已停止。")
