@@ -20,6 +20,8 @@ use windows::{
     },
 };
 
+const COMPARISON: i32 = 2;
+const INTRO: &str = "根据工作区、缩放和窗口比例重新判断。没有明显改善时，保持原样。";
 const LIST: i32 = 201;
 const TOGGLE: i32 = 202;
 const REMOVE: i32 = 203;
@@ -151,14 +153,9 @@ unsafe fn open() -> Result<(), &'static str> {
     let label =
         |text: &str, id, box_, face| child(w!("STATIC"), text, id, box_, WINDOW_STYLE(0x80), face);
     let button = |text, id, box_| child(w!("BUTTON"), text, id, box_, WS_TABSTOP, body);
-    label("新窗口智能适配", 1, [26, 20, 320, 40], heading)?;
+    label("新窗口智能适配", 1, [26, 20, 320, 36], heading)?;
     button("暂停全部", TOGGLE, [488, 20, 124, 36])?;
-    label(
-        "根据工作区、缩放和窗口比例重新判断。没有明显改善时，保持原样。",
-        2,
-        [28, 70, 584, 25],
-        body,
-    )?;
+    label(INTRO, COMPARISON, [28, 56, 584, 52], body)?;
     label("应用管理", 3, [28, 117, 100, 26], body)?;
     child(
         w!("BUTTON"),
@@ -288,6 +285,7 @@ unsafe fn refresh_buttons(hwnd: HWND) {
     );
 }
 unsafe fn entries(hwnd: HWND, rows: Vec<Row>, active: bool) {
+    text(hwnd, COMPARISON, INTRO);
     ACTIVE.set(active);
     let Ok(list) = GetDlgItem(hwnd, LIST) else {
         return;
@@ -364,7 +362,14 @@ unsafe fn update(hwnd: HWND, event: Notice) {
                 },
             );
         }
-        Notice::Applied(summary) | Notice::Info(summary) => text(hwnd, STATUS, &summary),
+        Notice::Automatic(summary, latest) => {
+            text(hwnd, STATUS, &summary);
+            text(
+                hwnd,
+                COMPARISON,
+                latest.upgrade().as_deref().map_or(INTRO, String::as_str),
+            );
+        }
         Notice::FitDone(result) => {
             REQUEST.set(false);
             match result {

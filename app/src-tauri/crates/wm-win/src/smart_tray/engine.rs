@@ -17,7 +17,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Sender},
-        Arc,
+        Arc, Weak,
     },
     thread,
 };
@@ -31,11 +31,10 @@ pub enum Trial {
 
 pub enum Notice {
     State(Vec<(String, String, bool)>, bool),
-    Info(String),
+    Automatic(String, Weak<String>),
     Choices(Vec<String>),
     Confirm(String),
     Saved,
-    Applied(String),
     FitDone(Result<Trial, &'static str>),
     UndoFailed(&'static str),
     Undone,
@@ -140,6 +139,7 @@ impl Controller {
                     layouts,
                     active: HashMap::new(),
                     undo: HashMap::new(),
+                    comparison: None,
                     generation,
                     watch: None,
                     tx,
@@ -155,11 +155,11 @@ impl Controller {
                     }
                     let automatic = matches!(event, Message::New(_));
                     if let Err(e) = state.dispatch(event) {
-                        (state.notify)(if automatic {
-                            Notice::Info(e.into())
+                        if automatic {
+                            state.report_automatic(e.into(), None);
                         } else {
-                            Notice::Problem(e)
-                        });
+                            (state.notify)(Notice::Problem(e));
+                        }
                     }
                     // 撤销仍要用同一观察器核对窗口代次。最后一项撤销清退后即退订。
                     if state.active.is_empty() && state.undo.is_empty() {
@@ -227,6 +227,7 @@ struct State {
     choices: Vec<Target>,
     active: HashMap<String, u64>,
     undo: HashMap<ObservedWindow, Undo>,
+    comparison: Option<Arc<String>>,
     generation: Arc<AtomicU64>,
     accepted: u64,
     watch: Option<WindowObservationRuntime>,
@@ -237,6 +238,17 @@ struct State {
 }
 
 impl State {
+    fn report_automatic(&mut self, status: String, comparison: Option<String>) {
+        // 消息排队也只能读到最近一条。暂停或变更授权时，旧消息随之失效。
+        self.comparison = comparison.map(Arc::new);
+        let latest = self
+            .comparison
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        (self.notify)(Notice::Automatic(status, latest));
+    }
+
     fn report(&self) {
         let rows = self
             .layouts
@@ -308,6 +320,7 @@ impl State {
             .map_err(|_| "本次已停用，但未保存到磁盘。重启后请先核对应用列表，再恢复适配。")
     }
     fn refresh(&mut self) {
+        self.comparison = None;
         self.active.clear();
         if !self.paused {
             let now = monotonic_ms();

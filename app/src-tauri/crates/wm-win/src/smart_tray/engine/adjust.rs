@@ -2,7 +2,7 @@
 use super::{rules, NewWindow, Notice, State, Trial, Undo};
 use crate::smart_tray::target::{current, foreground, Effect, Permit};
 use crate::{window_actions::monotonic_ms, window_observation::ObservedWindow};
-use std::thread;
+use std::{sync::atomic::Ordering, thread};
 
 impl State {
     pub(super) fn opened(&mut self, n: NewWindow) -> Result<(), &'static str> {
@@ -28,29 +28,37 @@ impl State {
         {
             return Ok(());
         }
-        let Some(rule) = self.layouts.iter().find(|r| r.matches(&original.layout)) else {
+        let Some(index) = self
+            .layouts
+            .iter()
+            .position(|r| r.matches(&original.layout))
+        else {
             return Ok(());
         };
+        let rule = &self.layouts[index];
         let goal = rules::suggest(&original.layout)?;
-        if !rule.allows(&original.layout, goal) {
-            let note = rule.skipped_resize_note(&original.layout, goal);
-            (self.notify)(Notice::Info(note));
-            return Ok(());
-        }
-        let name = original.layout.name.clone();
-        match self.apply(
-            n.window,
-            original,
-            goal,
-            Some((enabled, n.appeared, n.observed)),
-        )? {
-            Trial::Kept => (self.notify)(Notice::Info(format!(
-                "{name}   ·   没有明显改善，暂时保留原样。"
-            ))),
-            Trial::Adjusted(result) => {
-                (self.notify)(Notice::Applied(format!("{name}   ·   {result}")))
+        let before = original.layout.clone();
+        let status = if !rule.allows(&before, goal) {
+            rule.skipped_resize_note(&before, goal)
+        } else {
+            let name = &before.name;
+            match self.apply(
+                n.window,
+                original,
+                goal,
+                Some((enabled, n.appeared, n.observed)),
+            )? {
+                Trial::Kept => format!("{name}   ·   没有明显改善，暂时保留原样。"),
+                Trial::Adjusted(result) => format!("{name}   ·   {result}"),
             }
-        }
+        };
+        // 写前复核、写入及回读均已结束。排队中有用户操作时不再追加对照。
+        let comparison = if self.generation.load(Ordering::Acquire) == self.accepted {
+            self.layouts[index].comparison(&before, goal)
+        } else {
+            None
+        };
+        self.report_automatic(status, comparison);
         Ok(())
     }
 
