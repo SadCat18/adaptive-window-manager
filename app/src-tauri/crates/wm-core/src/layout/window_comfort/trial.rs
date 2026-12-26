@@ -1,12 +1,13 @@
 //! 主动试调时可选的少改宽高策略。自动开窗与添加应用仍然使用原建议。
 use super::{
     evaluate_window_comfort, frame_inside_work_area,
-    scoring::{full_visual_score, ideal_position},
+    scoring::{full_visual_score, ideal_position, visual_scores},
     work_area_margins, ComfortError, ComfortInput, ComfortResult, DecisionKind, DisplayConstraints,
     Rect, Size,
 };
+use crate::window_write::{classify_readback, ReadbackVerdict};
 
-/// 用于主动试调和只读对照。保持、仅移动以及展示条件已知的结果不变。
+/// 用于主动试调和只读对照。只细化起点在工作区内、符合应用下限的改尺寸建议。
 pub fn evaluate_window_trial(input: &ComfortInput) -> Result<ComfortResult, ComfortError> {
     let mut result = evaluate_window_comfort(input)?;
     if result.decision == DecisionKind::VisualSuggestionOnly
@@ -21,13 +22,13 @@ pub fn evaluate_window_trial(input: &ComfortInput) -> Result<ComfortResult, Comf
     Ok(result)
 }
 
-// 固定另一边，各项满分区间的交集连续。只在旧建议与原尺寸之间找最靠近原尺寸的一点。
-fn approach(start: i32, end: i32, full: impl Fn(i32) -> bool) -> i32 {
+// 固定另一边，各项分数不降的区间交集连续。只在旧建议与原尺寸之间找最靠近原尺寸的一点。
+fn approach(start: i32, end: i32, accepts: impl Fn(i32) -> bool) -> i32 {
     let at = |step| start + (end - start).signum() * step;
     let (mut low, mut high) = (0, (end - start).abs());
     while low < high {
         let mid = low + (high - low + 1) / 2;
-        if full(at(mid)) {
+        if accepts(at(mid)) {
             low = mid;
         } else {
             high = mid - 1;
@@ -39,13 +40,55 @@ fn approach(start: i32, end: i32, full: impl Fn(i32) -> bool) -> i32 {
 fn closer_frame(input: &ComfortInput, goal: Rect) -> Option<Rect> {
     let current = input.current_frame;
     let area = input.work_area;
-    let mut size = Size::of(goal);
     if !frame_inside_work_area(current, area)
         || input
             .app_min_size
             .is_some_and(|min| !min.fits(Size::of(current)))
-        || !full_visual_score(size, input)
     {
+        return None;
+    }
+    // 优先保留已有的少改结果。只有没找到稳定方案才单独尝试保宽。
+    if let Some(frame) = full_score_frame(input, goal) {
+        return Some(frame);
+    }
+    if current.width <= goal.width {
+        return None;
+    }
+    let size = Size::of(goal);
+    let bias = input.preference.density_bias;
+    let scores = |s| visual_scores(s, Size::of(area), input.dpi, bias);
+    let floor = scores(size);
+    let at = |width| {
+        let x = ideal_position(Size { width, ..size }, area, input.preference).x;
+        Rect { x, width, ..goal }
+    };
+    // 起点合规且原建议改了尺寸，因此原建议已居中。居中放宽时，左边只向左、右边只向右。
+    let left = goal.x.min(current.x);
+    let right = (goal.x + goal.width).max(current.x + current.width);
+    let width = approach(goal.width, current.width, |w| {
+        let frame = at(w);
+        frame.x >= left
+            && frame.x + w <= right
+            && scores(Size::of(frame))
+                .into_iter()
+                .zip(floor)
+                .all(|(s, min)| s >= min)
+    });
+    let frame = at(width);
+    if width == goal.width
+        || Size::of(frame) == Size::of(current)
+        || classify_readback(current, frame) == ReadbackVerdict::WithinTolerance
+    {
+        return None;
+    }
+    stable_frame(input, frame)
+}
+
+fn full_score_frame(input: &ComfortInput, goal: Rect) -> Option<Rect> {
+    let current = input.current_frame;
+    let area = input.work_area;
+    let mut size = Size::of(goal);
+    if !full_visual_score(size, input) {
         return None;
     }
     // 先尽量保住原高度，再少改宽度。两端尺寸都合法，每步都必须保住各项满分。
@@ -64,7 +107,11 @@ fn closer_frame(input: &ComfortInput, goal: Rect) -> Option<Rect> {
     let between = |v: i32, a: i32, b: i32| v.clamp(a.min(b), a.max(b));
     frame.x = between(frame.x, current.x, goal.x);
     frame.y = between(frame.y, current.y, goal.y);
-    if !frame_inside_work_area(frame, area) {
+    stable_frame(input, frame)
+}
+
+fn stable_frame(input: &ComfortInput, frame: Rect) -> Option<Rect> {
+    if !frame_inside_work_area(frame, input.work_area) {
         return None;
     }
     let again = evaluate_window_comfort(&ComfortInput {
@@ -140,6 +187,32 @@ mod tests {
     }
 
     #[test]
+    fn preserve_width_stops_at_the_edge_or_first_weaker_score() {
+        // 全留原宽会在 1233 时多挪左边一像素。只保留能通过检查的部分，避免退回 690。
+        for (mut input, left, width) in [
+            (sample([1256, 2292], [12, 52, 1232, 1925], 144), 12, 1232),
+            (sample([1256, 2292], [12, 52, 1233, 1925], 144), 12, 1232),
+            // 1524 会降低有效宽度分，即使总分仍有改善也不换。
+            (sample([2160, 3792], [108, 284, 1944, 3223], 96), 318, 1523),
+        ] {
+            let base = evaluate_window_comfort(&input).unwrap().recommended_frame;
+            let trial = evaluate_window_trial(&input).unwrap();
+            let expected = Rect {
+                x: left,
+                width,
+                ..base
+            };
+            assert_eq!(trial.recommended_frame, expected);
+            assert_eq!(trial.evidence, EvidenceSufficiency::InsufficientVisualOnly);
+            input.current_frame = expected;
+            assert_eq!(
+                evaluate_window_trial(&input).unwrap().decision,
+                DecisionKind::KeepOriginal
+            );
+        }
+    }
+
+    #[test]
     fn trial_preserves_other_cases_and_falls_back_if_projected_frame_would_move() {
         let same = |t: &ComfortInput| {
             let old = evaluate_window_comfort(t).unwrap();
@@ -147,7 +220,7 @@ mod tests {
         };
         // #401 常规样本 2969。夹到 (259, 73) 的 613 × 748 会在下一次试调时再挪一次。
         same(&sample([1440, 840], [7, 73, 430, 748], 96));
-        // 分项没有全满，即使原宽或原高碰巧能得到相同总分也照旧。
+        // 原建议需要加宽，分项未满时即使总分相同也照旧。
         same(&sample([1080, 1872], [280, 343, 510, 819], 120));
         let mut t = sample([1920, 1040], [747, 28, 525, 878], 96);
         assert_ne!(evaluate_window_trial(&t), evaluate_window_comfort(&t));
