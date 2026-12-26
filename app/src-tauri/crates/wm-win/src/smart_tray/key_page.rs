@@ -99,6 +99,7 @@ unsafe fn page(hwnd: HWND, editing: bool) {
     for id in (1..=5).chain(201..=OPEN) {
         visibility(id, !editing);
     }
+    visibility(super::ui::LESS_RESIZE, !editing);
     for id in 300..=BACK {
         visibility(id, editing);
     }

@@ -54,12 +54,12 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn fit(&mut self, raw: usize) -> Result<Trial, &'static str> {
+    pub(super) fn fit(&mut self, raw: usize, less_resize: bool) -> Result<Trial, &'static str> {
         let original = current(raw, &self.root, false)?;
         if foreground() != raw {
             return Err("前台窗口已经改变。");
         }
-        let goal = rules::suggest(&original.layout)?;
+        let goal = rules::suggest_trial(&original.layout, less_resize)?;
         // 无需改窗时直接给出结论，避免为一次保持原样而安装观察器。
         if goal == original.layout.rect() {
             return Ok(Trial::Kept);

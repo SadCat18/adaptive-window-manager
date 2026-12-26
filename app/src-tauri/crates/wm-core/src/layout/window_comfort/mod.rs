@@ -8,6 +8,9 @@
 
 mod candidates;
 mod scoring;
+mod trial;
+
+pub use trial::evaluate_window_trial;
 
 use crate::frame_geometry::Rect;
 use crate::layout::Size;

@@ -59,7 +59,7 @@ enum Message {
     Choices,
     Choose(Option<usize>),
     Toggle(String, bool),
-    Fit(usize),
+    Fit { raw: usize, less_resize: bool },
     Select(usize),
     Confirm(bool),
     Undo(usize),
@@ -186,8 +186,8 @@ impl Controller {
     pub fn toggle(&self, key: String, enabled: bool) {
         self.send(Message::Toggle(key, enabled));
     }
-    pub fn fit(&self, raw: usize) {
-        self.send(Message::Fit(raw));
+    pub fn fit(&self, raw: usize, less_resize: bool) {
+        self.send(Message::Fit { raw, less_resize });
     }
     pub fn select(&self, raw: usize) {
         self.send(Message::Select(raw));
@@ -413,8 +413,8 @@ impl State {
                 rows.retain(|r| r.key != key);
                 self.revoke(rows)?;
             }
-            Message::Fit(raw) => {
-                let result = self.fit(raw);
+            Message::Fit { raw, less_resize } => {
+                let result = self.fit(raw, less_resize);
                 (self.notify)(Notice::FitDone(result));
             }
             Message::Undo(raw) => {
