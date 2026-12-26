@@ -218,6 +218,7 @@ impl WindowWriteLogger for Gate<'_> {
 
 pub enum Effect {
     BelowMinimum,
+    OutsideTrial(Rect),
     Skipped(&'static str),
     Uncertain,
     Pending(Box<Target>),
@@ -226,7 +227,13 @@ pub enum Effect {
 
 // 调用方在调用前保有完整快照。最多写一次，回读不可靠时不做第二次猜测性写入。
 impl Permit<'_> {
-    pub fn apply(&self, before: &Target, goal: Rect, check: Option<minimum::Check>) -> Effect {
+    pub fn apply(
+        &self,
+        before: &Target,
+        goal: Rect,
+        check: Option<minimum::Check>,
+        trial: Option<&rules::Rule>,
+    ) -> Effect {
         const SKIP: &str = "窗口或输入状态变化，未确认调整。";
         let Some(input) = input_tick() else {
             return Effect::Skipped(SKIP);
@@ -248,6 +255,10 @@ impl Permit<'_> {
         } else {
             goal
         };
+        // 许可只过滤最终建议。下限核对可能改变两轴，不能拿已认可的宽高反向构造目标。
+        if trial.is_some_and(|rule| !rule.accepts_trial(&before.layout, goal)) {
+            return Effect::OutsideTrial(goal);
+        }
         let outcome = write_snapshot_rect_no_restore(&before.snap, goal, &gate);
         if !gate.sent.get() {
             return Effect::Skipped(SKIP);

@@ -3,6 +3,7 @@ use super::{
     recent::{Opening, Recent},
     rules::{self, Rule},
     target::{self, current, foreground, Target},
+    trials::{Choice, Trials},
 };
 use crate::{
     window_actions::monotonic_ms,
@@ -30,8 +31,12 @@ pub enum Trial {
     Adjusted(String),
 }
 
+pub type Row = (String, String, bool, Choice);
+
 pub enum Notice {
-    State(Vec<(String, String, bool)>, bool),
+    State(Vec<Row>, bool, bool),
+    TrialQuestion(String),
+    TrialStatus(&'static str),
     Automatic(Weak<Opening>),
     Choices(Vec<String>),
     Confirm(String),
@@ -59,8 +64,10 @@ enum Message {
     Choices,
     Choose(Option<usize>),
     Toggle(String, bool),
-    CheckMinimum(bool),
-    Fit { raw: usize, less_resize: bool },
+    Options(bool, bool),
+    UseTrial(String, Choice),
+    Touched(ObservedWindow),
+    Fit(usize),
     Select(usize),
     Confirm(bool),
     Undo(usize),
@@ -94,6 +101,9 @@ impl ObservationSink for Sink {
                     appeared: *appeared_at_ms,
                     observed: *observed_at_ms,
                 }));
+            }
+            ObservationEvent::ManualMoveSizeEnded { window, .. } => {
+                let _ = self.0.send(Message::Touched(*window));
             }
             ObservationEvent::WindowDestroyed { window } => {
                 let _ = self.0.send(Message::Gone(*window));
@@ -137,7 +147,7 @@ impl Controller {
                     root,
                     path,
                     paused: !layouts.is_empty(),
-                    check_minimum: false,
+                    trials: Trials::new(),
                     choices: Vec::new(),
                     layouts,
                     active: HashMap::new(),
@@ -151,7 +161,7 @@ impl Controller {
                     pending: None,
                     accepted: 0,
                 };
-                state.report();
+                state.report(true);
                 while let Ok(event) = rx.recv() {
                     if matches!(event, Message::Stop) {
                         break;
@@ -189,12 +199,14 @@ impl Controller {
     pub fn toggle(&self, key: String, enabled: bool) {
         self.send(Message::Toggle(key, enabled));
     }
-    pub fn fit(&self, raw: usize, less_resize: bool) {
-        self.send(Message::Fit { raw, less_resize });
+    pub fn fit(&self, raw: usize) {
+        self.send(Message::Fit(raw));
     }
-    pub fn check_minimum(&self, enabled: bool) {
-        // 和暂停一样，开关变化立即使在途操作失效，排队动作不能沿用旧选择。
-        self.send(Message::CheckMinimum(enabled));
+    pub fn options(&self, less: bool, check: bool) {
+        self.send(Message::Options(less, check));
+    }
+    pub fn use_trial(&self, key: String, choice: Choice) {
+        self.send(Message::UseTrial(key, choice));
     }
     pub fn select(&self, raw: usize) {
         self.send(Message::Select(raw));
@@ -226,12 +238,17 @@ struct Undo {
     applied: Option<Target>,
 }
 
+enum Pending {
+    Add(Box<Target>),
+    Trial(String, ObservedWindow, u64),
+}
+
 struct State {
     root: PathBuf,
     path: PathBuf,
     layouts: Vec<Rule>,
     paused: bool,
-    check_minimum: bool,
+    trials: Trials<ObservedWindow>,
     choices: Vec<Target>,
     active: HashMap<String, u64>,
     undo: HashMap<ObservedWindow, Undo>,
@@ -242,7 +259,7 @@ struct State {
     tx: Sender<Message>,
     watched_pid: u32,
     notify: Box<dyn Fn(Notice)>,
-    pending: Option<Target>,
+    pending: Option<Pending>,
 }
 
 impl State {
@@ -251,29 +268,31 @@ impl State {
         (self.notify)(Notice::Automatic(latest));
     }
 
-    fn report(&self) {
+    fn report(&self, reset: bool) {
         let rows = self
             .layouts
             .iter()
             .map(|r| {
+                let trial = self.trials.approved(&r.key);
                 let state = if !r.enabled {
                     "已停用"
                 } else if self.paused {
                     "待恢复"
+                } else if trial.is_some() {
+                    "本次试调"
                 } else {
                     "智能适配"
                 };
+                let [w, h] = trial.unwrap_or(r).size;
                 (
                     r.key.clone(),
-                    format!(
-                        "{state}       {}       已认可 {} × {}",
-                        r.name, r.size[0], r.size[1]
-                    ),
+                    format!("{state}       {}       已认可 {w} × {h}", r.name),
                     r.enabled,
+                    self.trials.choice(&r.key),
                 )
             })
             .collect();
-        (self.notify)(Notice::State(rows, !self.paused));
+        (self.notify)(Notice::State(rows, !self.paused, reset));
     }
 
     fn select(&mut self, t: Target) -> Result<(), &'static str> {
@@ -299,23 +318,25 @@ impl State {
             允许适窗为同类新窗口重新判断位置，只有再次建议 {} × {} 且显示条件相同时才自动改到该尺寸。其他建议留在面板。{}\n\n\
             只看外框，无法确认内部内容。浏览器不区分网页或账号。授权只存本机，替换该应用原授权。应用可能记住结果。可用“撤销本窗”快捷键恢复。",
             r.name,r.frame[2],r.frame[3],current,goal.width,goal.height,status);
-        self.pending = Some(t);
+        self.pending = Some(Pending::Add(Box::new(t)));
         (self.notify)(Notice::Confirm(text));
         Ok(())
     }
 
-    fn replace(&mut self, rows: Vec<Rule>) -> Result<(), &'static str> {
+    fn replace(&mut self, rows: Vec<Rule>, key: &str) -> Result<(), &'static str> {
         if !self.paused && rows.iter().any(|r| r.enabled) {
             self.start()?;
         }
         rules::save(&self.path, &rows)?;
+        self.trials.reset(key);
         self.layouts = rows;
         self.refresh();
         Ok(())
     }
 
     // 收回授权先在本次会话生效。即使磁盘只读，后续事件和全局恢复也不能重新启用它。
-    fn revoke(&mut self, rows: Vec<Rule>) -> Result<(), &'static str> {
+    fn revoke(&mut self, rows: Vec<Rule>, key: &str) -> Result<(), &'static str> {
+        self.trials.reset(key);
         self.layouts = rows;
         self.refresh();
         rules::save(&self.path, &self.layouts)
@@ -333,7 +354,7 @@ impl State {
                     .map(|r| (r.key.clone(), now)),
             );
         }
-        self.report();
+        self.report(true);
     }
     fn start(&mut self) -> Result<(), &'static str> {
         if self.watch.is_none() {
@@ -350,7 +371,11 @@ impl State {
         match msg {
             Message::New(n) => return self.opened(n),
             Message::Gone(w) => {
-                self.undo.remove(&w);
+                self.remove_undo(w);
+                return Ok(());
+            }
+            Message::Touched(w) => {
+                self.discard_sample(w);
                 return Ok(());
             }
             _ => self.accepted = self.accepted.wrapping_add(1),
@@ -390,8 +415,13 @@ impl State {
                 self.select(t)?;
             }
             Message::Confirm(yes) => {
-                let Some(t) = self.pending.take() else {
-                    return Ok(());
+                let t = match self.pending.take() {
+                    Some(Pending::Add(t)) => *t,
+                    Some(Pending::Trial(key, id, asked)) => {
+                        self.confirm_trial(&key, id, asked, yes);
+                        return Ok(());
+                    }
+                    None => return Ok(()),
                 };
                 if !yes {
                     return Ok(());
@@ -402,12 +432,15 @@ impl State {
                 let mut rows = self.layouts.clone();
                 rows.retain(|r| r.key != t.layout.key);
                 rows.push(Rule::approved(&t.layout, rules::suggest(&t.layout)?));
-                self.replace(rows)?;
+                self.replace(rows, &t.layout.key)?;
                 (self.notify)(Notice::Saved);
             }
             Message::Enable(yes) => {
                 if yes && self.layouts.iter().any(|r| r.enabled) {
                     self.start()?;
+                }
+                if !yes {
+                    self.trials.clear();
                 }
                 self.paused = !yes;
                 self.refresh();
@@ -417,22 +450,29 @@ impl State {
                 if let Some(row) = rows.iter_mut().find(|r| r.key == key) {
                     row.enabled = enabled;
                     if enabled {
-                        self.replace(rows)?;
+                        self.replace(rows, &key)?;
                     } else {
-                        self.revoke(rows)?;
+                        self.revoke(rows, &key)?;
                     }
                 }
             }
             Message::Forget(key) => {
                 let mut rows = self.layouts.clone();
                 rows.retain(|r| r.key != key);
-                self.revoke(rows)?;
+                self.revoke(rows, &key)?;
             }
-            Message::Fit { raw, less_resize } => {
-                let result = self.fit(raw, less_resize);
+            Message::UseTrial(key, choice) => self.request_trial(key, choice),
+            Message::Fit(raw) => {
+                let result = self.fit(raw);
                 (self.notify)(Notice::FitDone(result));
             }
-            Message::CheckMinimum(enabled) => self.check_minimum = enabled,
+            Message::Options(less, check) => {
+                if self.trials.options(less, check) {
+                    self.refresh();
+                } else if !less || !check {
+                    self.report(false);
+                }
+            }
             Message::Undo(raw) => {
                 if let Err(msg) = self.restore(raw) {
                     (self.notify)(Notice::UndoFailed(msg))
@@ -445,3 +485,4 @@ impl State {
 }
 
 mod adjust;
+mod confirm;

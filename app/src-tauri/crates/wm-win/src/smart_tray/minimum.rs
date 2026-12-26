@@ -1,4 +1,4 @@
-//! 下限仅用于本次缩小。只有主动试调同时选中两个选项，才允许在原改动范围内重算。
+//! 下限仅用于本次缩小。双选的主动试调及用户确认的本次试调方案可以重算，原授权仍只否决。
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
@@ -31,11 +31,11 @@ pub(super) enum Check {
 pub(super) fn policy(
     enabled: bool,
     less_resize: bool,
-    automatic: bool,
+    original_authorization: bool,
     before: Rect,
     goal: Rect,
 ) -> Option<Check> {
-    requested(enabled, before, goal).then_some(if less_resize && !automatic {
+    requested(enabled, before, goal).then_some(if less_resize && !original_authorization {
         Check::RetryTrial
     } else {
         Check::Veto
@@ -208,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn only_combined_manual_trial_can_recalculate_with_the_same_reply() {
+    fn combined_trial_can_recalculate_but_original_authorization_only_vetoes() {
         let layout = sample();
         let start = layout.rect();
         let original = suggest_trial(&layout, true).unwrap();
@@ -233,7 +233,21 @@ mod tests {
         // 不可见部分合计宽 12、高 8。可见下限 782 × 686，不直接把下限当目标。
         assert_eq!(attempt(true, false, [794, 39]), Some([121, 14, 782, 682]));
         assert_eq!(attempt(true, false, [136, 694]), Some([143, 12, 737, 686]));
-        assert_eq!(attempt(true, false, [794, 694]), Some([120, 12, 783, 686]));
+        let accepted = attempt(true, false, [794, 694]).unwrap();
+        assert_eq!(accepted, [120, 12, 783, 686]);
+        let rect = |frame| {
+            Layout {
+                frame,
+                ..layout.clone()
+            }
+            .rect()
+        };
+        let trial = crate::smart_tray::rules::Rule::approved(&layout, rect(accepted));
+        assert!(trial.accepts_trial(&layout, rect(accepted)));
+        for changed_minimum in [SYSTEM, [794, 695]] {
+            assert!(!attempt(true, false, changed_minimum)
+                .is_some_and(|frame| trial.accepts_trial(&layout, rect(frame))));
+        }
         assert_eq!(attempt(true, false, [outer.width, outer.height]), None);
         let failed = |rect| {
             resolve(&layout, original, Check::RetryTrial, rect, MARGINS, || {

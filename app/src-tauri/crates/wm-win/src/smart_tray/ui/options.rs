@@ -1,16 +1,18 @@
-//! 两项选择都只在本次运行生效，不修改自动适配授权。
-use super::{send, text, STATUS};
+//! 两项选择本身不改变授权。复用试调需要在已添加的应用上单独确认。
+use super::{selected, send, text, ITEM, REMOVE, REQUEST, ROWS, STATUS, TOGGLE};
+use crate::smart_tray::trials::Choice;
 use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         Graphics::Gdi::HFONT,
-        UI::WindowsAndMessaging::*,
+        UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
     },
 };
 
 pub const LESS_RESIZE: i32 = 210;
 pub const CHECK_MINIMUM: i32 = 211;
+pub const USE_TRIAL: i32 = 212;
 
 pub(super) fn setup(
     child: impl Fn(PCWSTR, &str, i32, [i32; 4], WINDOW_STYLE, HFONT) -> Result<(), &'static str>,
@@ -38,26 +40,66 @@ pub(super) fn setup(
     )
 }
 
-pub(super) unsafe fn checked(hwnd: HWND, id: i32) -> bool {
+unsafe fn checked(hwnd: HWND, id: i32) -> bool {
     SendDlgItemMessageW(hwnd, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
 }
 
 pub(super) unsafe fn changed(hwnd: HWND, id: i32) {
     let check = checked(hwnd, CHECK_MINIMUM);
     let less = checked(hwnd, LESS_RESIZE);
-    if id == CHECK_MINIMUM {
-        send(|c| c.check_minimum(check));
-    }
+    send(|c| c.options(less, check));
     let hint = if check && less {
-        "试调建议低于下限时，重算一次，有改善才调整。自动适配遇到下限仍保留原样。"
+        "对已启用应用试调改大小后，选中它，点「用这次试调…」可让同类新窗也这样判断。"
     } else if check {
-        "仅在要缩小时询问一次。低于应用下限或核对失败就不调。无法保证内容完整。"
+        "缩小前只询问一次，低于下限或核对失败就不调。自动适配沿用原授权。"
     } else if less {
-        "试调时尽量少改宽高。无法确认内容完整。自动适配不变。"
+        "试调时尽量少改宽高，无法确认内容完整。自动适配沿用原授权。"
     } else if id == CHECK_MINIMUM {
         "已关闭尺寸下限核对。恢复按外框判断。"
     } else {
         "试调已恢复原建议。自动适配不变。"
     };
     text(hwnd, STATUS, hint);
+}
+
+pub(super) unsafe fn refresh_buttons(hwnd: HWND) {
+    let row = selected(hwnd);
+    let choice = row.as_ref().map_or(Choice::Unavailable, |r| r.3);
+    for id in [TOGGLE, ITEM, REMOVE, USE_TRIAL] {
+        if let Ok(button) = GetDlgItem(hwnd, id) {
+            let enabled = match id {
+                TOGGLE => !ROWS.with_borrow(Vec::is_empty),
+                USE_TRIAL => choice != Choice::Unavailable,
+                _ => row.is_some(),
+            };
+            let _ = EnableWindow(button, enabled);
+        }
+    }
+    text(
+        hwnd,
+        ITEM,
+        if row.is_some_and(|r| !r.2) {
+            "启用所选"
+        } else {
+            "停用所选"
+        },
+    );
+    text(
+        hwnd,
+        USE_TRIAL,
+        if choice == Choice::Revert {
+            "恢复原授权"
+        } else {
+            "用这次试调…"
+        },
+    );
+}
+
+pub(super) unsafe fn use_trial(hwnd: HWND) {
+    if let Some((key, _, _, choice)) = selected(hwnd) {
+        if choice != Choice::Unavailable {
+            REQUEST.set(true);
+            send(|c| c.use_trial(key, choice));
+        }
+    }
 }

@@ -14,6 +14,7 @@ mod signal;
 mod target;
 #[cfg(windows)]
 mod tray;
+mod trials;
 #[cfg(windows)]
 mod ui;
 
