@@ -1,15 +1,159 @@
-//! 拖动下限只排除目标，不生成或修改建议，也不用于认可尺寸。
+//! 下限仅用于本次缩小。只有主动试调同时选中两个选项，才允许在原改动范围内重算。
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
-pub(super) use native::{allows, display_matches};
+pub(super) use native::{checked_goal, display_matches};
 
-use wm_core::frame_geometry::Rect;
+use super::rules::{changed, Layout};
+use wm_core::{
+    frame_geometry::{outer_for_visible, FrameMargins, Rect},
+    layout::{
+        window_comfort::{
+            evaluate_window_comfort, evaluate_window_trial, ComfortInput, DecisionKind,
+            DisplayConstraints, EvidenceSufficiency,
+        },
+        Size,
+    },
+};
 
 const UNKNOWN: &str = "无法核实应用的尺寸下限，未调整。";
 
-pub(super) fn requested(enabled: bool, before: Rect, goal: Rect) -> bool {
+fn requested(enabled: bool, before: Rect, goal: Rect) -> bool {
     enabled && (goal.width < before.width || goal.height < before.height)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Check {
+    Veto,
+    RetryTrial,
+}
+
+pub(super) fn policy(
+    enabled: bool,
+    less_resize: bool,
+    automatic: bool,
+    before: Rect,
+    goal: Rect,
+) -> Option<Check> {
+    requested(enabled, before, goal).then_some(if less_resize && !automatic {
+        Check::RetryTrial
+    } else {
+        Check::Veto
+    })
+}
+
+struct Reply {
+    system: [i32; 2],
+    minimum: [i32; 2],
+    maximum: [i32; 2],
+}
+
+fn resolve(
+    layout: &Layout,
+    goal: Rect,
+    check: Check,
+    current_outer: Rect,
+    margins: FrameMargins,
+    ask: impl FnOnce() -> Result<Reply, &'static str>,
+) -> Result<Option<Rect>, &'static str> {
+    let outer = |r| outer_for_visible(r, margins).map_err(|_| UNKNOWN);
+    if !layout.valid() || outer(layout.rect())? != current_outer {
+        return Err(UNKNOWN);
+    }
+    let goal_outer = outer(goal)?;
+    let Reply {
+        system,
+        minimum,
+        maximum,
+    } = ask()?;
+    if accepts(current_outer, goal_outer, system, minimum, maximum)? {
+        return Ok(Some(goal));
+    }
+    if check == Check::Veto {
+        return Ok(None);
+    }
+    // 只有高于系统预填的方向才有独立线索。未知轴沿用内核的最小正尺寸。
+    let axis = |i: usize, hidden: i32| {
+        if minimum[i] == system[i] {
+            Ok(1)
+        } else {
+            minimum[i]
+                .checked_sub(hidden)
+                .filter(|&v| v > 0)
+                .ok_or(UNKNOWN)
+        }
+    };
+    let floor = Size {
+        width: axis(0, current_outer.width - layout.frame[2])?,
+        height: axis(1, current_outer.height - layout.frame[3])?,
+    };
+    let Some(revised) = recalculate(layout, goal, floor) else {
+        return Ok(None);
+    };
+    // 最后与同一次回复在外框口径逐轴比对，不二次询问或尝试写窗。
+    let result = outer(revised)?;
+    Ok([result.width, result.height]
+        .into_iter()
+        .enumerate()
+        .all(|(i, v)| (minimum[i]..=maximum[i]).contains(&v))
+        .then_some(revised))
+}
+
+fn recalculate(layout: &Layout, goal: Rect, floor: Size) -> Option<Rect> {
+    let current = layout.rect();
+    let [x, y, width, height] = layout.area;
+    let input = ComfortInput {
+        work_area: Rect {
+            x,
+            y,
+            width,
+            height,
+        },
+        current_frame: current,
+        dpi: layout.dpi as u32,
+        // 保住另一轴，避免只差一点高度，却因重新采样而把宽度改得更多。
+        app_min_size: Some(Size {
+            width: floor.width.max(current.width.min(goal.width)),
+            height: floor.height.max(current.height.min(goal.height)),
+        }),
+        display_constraints: DisplayConstraints::Unknown,
+        preference: Default::default(),
+    };
+    let result = evaluate_window_trial(&input).ok()?;
+    let revised = result.recommended_frame;
+    if result.decision != DecisionKind::VisualSuggestionOnly
+        || result.evidence != EvidenceSufficiency::InsufficientVisualOnly
+        || !changed(current, revised)
+        || !within_change(current, goal, revised)
+    {
+        return None;
+    }
+    // 新一轮试调从无下限重新开始。无论有无本次实际下限，复算都必须停在同一外框。
+    for app_min_size in [None, Some(floor)] {
+        let verified = evaluate_window_comfort(&ComfortInput {
+            current_frame: revised,
+            app_min_size,
+            ..input.clone()
+        })
+        .ok()?;
+        if verified.decision != DecisionKind::KeepOriginal || verified.recommended_frame != revised
+        {
+            return None;
+        }
+    }
+    Some(revised)
+}
+
+fn within_change(current: Rect, goal: Rect, revised: Rect) -> bool {
+    let edges = |r: Rect| {
+        let [x, y, w, h] = [r.x, r.y, r.width, r.height].map(i64::from);
+        [x, y, x + w, y + h, w, h]
+    };
+    edges(current)
+        .into_iter()
+        .zip(edges(goal))
+        .zip(edges(revised))
+        .all(|((a, b), v)| (a.min(b)..=a.max(b)).contains(&v))
 }
 
 // 两边都是同一缩放下的物理外框。系统预填值没有提供独立于系统的应用线索。
@@ -34,7 +178,7 @@ fn accepts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wm_core::frame_geometry::{outer_for_visible, FrameMargins};
+    use crate::smart_tray::rules::{coords, suggest_trial};
 
     const CURRENT: Rect = Rect {
         x: -900,
@@ -44,6 +188,87 @@ mod tests {
     };
     const SYSTEM: [i32; 2] = [136, 39];
     const MAX: [i32; 2] = [1920, 1080];
+    const MARGINS: FrameMargins = FrameMargins {
+        left: 5,
+        top: 0,
+        right: 7,
+        bottom: 8,
+    };
+
+    fn sample() -> Layout {
+        Layout {
+            key: format!("app_{}", "1".repeat(32)),
+            name: "sample.exe".into(),
+            class: "Main".into(),
+            monitor: format!("mon_{}", "0".repeat(16)),
+            area: [0, 0, 1024, 720],
+            frame: [22, 12, 980, 695],
+            dpi: 96,
+        }
+    }
+
+    #[test]
+    fn only_combined_manual_trial_can_recalculate_with_the_same_reply() {
+        let layout = sample();
+        let start = layout.rect();
+        let original = suggest_trial(&layout, true).unwrap();
+        let outer = outer_for_visible(start, MARGINS).unwrap();
+        assert_eq!(coords(original), [143, 14, 737, 682]);
+        let attempt = |less, auto, minimum| {
+            let check = policy(true, less, auto, start, original).unwrap();
+            resolve(&layout, original, check, outer, MARGINS, || {
+                Ok(Reply {
+                    system: SYSTEM,
+                    minimum,
+                    maximum: MAX,
+                })
+            })
+            .unwrap()
+            .map(coords)
+        };
+        assert_eq!(policy(false, true, false, start, original), None);
+        assert_eq!(attempt(false, false, [794, 694]), None);
+        assert_eq!(attempt(true, true, [794, 694]), None);
+        assert_eq!(attempt(true, false, SYSTEM), Some(coords(original)));
+        // 不可见部分合计宽 12、高 8。可见下限 782 × 686，不直接把下限当目标。
+        assert_eq!(attempt(true, false, [794, 39]), Some([121, 14, 782, 682]));
+        assert_eq!(attempt(true, false, [136, 694]), Some([143, 12, 737, 686]));
+        assert_eq!(attempt(true, false, [794, 694]), Some([120, 12, 783, 686]));
+        assert_eq!(attempt(true, false, [outer.width, outer.height]), None);
+        let failed = |rect| {
+            resolve(&layout, original, Check::RetryTrial, rect, MARGINS, || {
+                Err("超时")
+            })
+        };
+        assert_eq!(failed(outer), Err("超时"));
+        // 外框已变化时甚至不应发送询问。
+        assert_eq!(failed(Rect { x: 0, ..outer }), Err(UNKNOWN));
+    }
+
+    #[test]
+    fn keep_the_other_axis_and_refuse_extra_motion_on_a_scaled_display() {
+        let mut layout = Layout {
+            area: [-1536, 0, 1536, 816],
+            frame: [-1488, 0, 1446, 815],
+            dpi: 120,
+            ..sample()
+        };
+        let floor = Size {
+            width: 1100,
+            height: 775,
+        };
+        let goal = suggest_trial(&layout, true).unwrap();
+        assert_eq!(coords(goal), [-1321, 16, 1105, 773]);
+        assert_eq!(
+            recalculate(&layout, goal, floor).map(coords),
+            Some([-1322, 15, 1107, 775])
+        );
+        // 第二扇窗的原建议不改上沿，重算可能从 y=27 移到 15，应停下。
+        layout.frame = [-1498, 27, 1493, 784];
+        let goal = suggest_trial(&layout, true).unwrap();
+        assert_eq!(goal.y, 27);
+        assert_eq!(recalculate(&layout, goal, floor), None);
+    }
 
     #[test]
     fn ask_only_when_opted_in_and_at_least_one_axis_shrinks() {
@@ -79,12 +304,7 @@ mod tests {
                 height: 580,
                 ..CURRENT
             },
-            FrameMargins {
-                left: 5,
-                top: 0,
-                right: 7,
-                bottom: 8,
-            },
+            MARGINS,
         )
         .unwrap();
         let permits = |minimum| accepts(CURRENT, goal, SYSTEM, minimum, MAX);

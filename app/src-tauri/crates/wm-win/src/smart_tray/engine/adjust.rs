@@ -81,7 +81,7 @@ impl State {
             .as_ref()
             .and_then(|w| w.tracked_instance(original.snap.identity).ok().flatten())
             .ok_or("无法确认这扇窗的身份，未调整。")?;
-        self.apply(instance, original, goal, None)?
+        self.apply_once(instance, original, goal, None, less_resize)?
             .map(Trial::Adjusted)
             .ok_or(TOO_SMALL)
     }
@@ -94,6 +94,19 @@ impl State {
         goal: wm_core::frame_geometry::Rect,
         timing: Option<(u64, u64, u64)>,
     ) -> Result<Option<String>, &'static str> {
+        // 自动开窗只许否决已授权的建议，不能换成另一个尺寸。
+        self.apply_once(instance, original, goal, timing, false)
+    }
+
+    fn apply_once(
+        &mut self,
+        instance: ObservedWindow,
+        original: crate::smart_tray::target::Target,
+        goal: wm_core::frame_geometry::Rect,
+        timing: Option<(u64, u64, u64)>,
+        less_resize: bool,
+    ) -> Result<Option<String>, &'static str> {
+        use crate::smart_tray::minimum;
         let before = &original.layout;
         if let Some(record) = self.undo.get(&instance) {
             if timing.is_some() || record.applied.as_ref() == Some(&original) {
@@ -102,14 +115,13 @@ impl State {
             // 旧快照不再可撤销，只有用户再次主动试调才可将手调后的当前状态作为新起点。
             self.undo.remove(&instance);
         }
-        let summary = if (goal.width, goal.height) == (before.frame[2], before.frame[3]) {
-            "已调整位置，大小不变".to_owned()
-        } else {
-            format!(
-                "已调整  ·  {} × {} → {} × {}",
-                before.frame[2], before.frame[3], goal.width, goal.height
-            )
-        };
+        let check = minimum::policy(
+            self.check_minimum,
+            less_resize,
+            timing.is_some(),
+            before.rect(),
+            goal,
+        );
         let Some(runtime) = &self.watch else {
             return Err("观察尚未就绪，未调整。");
         };
@@ -125,7 +137,7 @@ impl State {
             original,
             applied: None,
         });
-        match permit.apply(&entry.original, goal, self.check_minimum) {
+        match permit.apply(&entry.original, goal, check) {
             Effect::BelowMinimum => {
                 self.undo.remove(&instance);
                 Ok(None)
@@ -142,13 +154,25 @@ impl State {
                 entry.applied = Some(*after);
                 Err("尚未确认最终位置。可在原窗口使用“撤销本窗”核对并恢复。")
             }
-            Effect::Changed(after) => {
-                let exact = after.layout.rect() == goal;
+            Effect::Changed(after, requested) => {
+                let exact = after.layout.rect() == requested;
                 entry.applied = Some(*after);
                 if !exact {
                     return Err("应用只接受了部分调整，可在该窗口使用“撤销本窗”恢复。");
                 }
-                Ok(Some(summary))
+                let [_, _, w, h] = entry.original.layout.frame;
+                if (requested.width, requested.height) == (w, h) {
+                    return Ok(Some("已调整位置，大小不变".to_owned()));
+                }
+                let result = if requested == goal {
+                    "已调整"
+                } else {
+                    "已按下限重算并调整"
+                };
+                Ok(Some(format!(
+                    "{result}  ·  {w} × {h} → {} × {}",
+                    requested.width, requested.height
+                )))
             }
         }
     }
@@ -178,8 +202,8 @@ impl State {
         };
         let goal = record.original.layout.rect();
         // 撤销只恢复已核实的原始快照，不询问、不替换目标。
-        match permit.apply(&now, goal, false) {
-            Effect::Changed(after) if *after == record.original => {
+        match permit.apply(&now, goal, None) {
+            Effect::Changed(after, _) if *after == record.original => {
                 self.undo.remove(&instance);
                 (self.notify)(Notice::Undone);
                 Ok(())

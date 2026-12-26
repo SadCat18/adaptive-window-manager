@@ -1,5 +1,5 @@
 //! 只在智能托盘工作线程内同步询问一次，不缓存回复。
-use super::{accepts, UNKNOWN};
+use super::{resolve, Check, Reply, UNKNOWN};
 use crate::{
     elevation::self_process_privilege, smart_tray::target::Target, window_snapshot::WindowFrame,
 };
@@ -8,10 +8,7 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, WPARAM},
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
-use wm_core::{
-    elevation::IntegrityLevel,
-    frame_geometry::{outer_for_visible, Rect},
-};
+use wm_core::{elevation::IntegrityLevel, frame_geometry::Rect};
 
 // 留出写前复核时间，不延长已有的新窗口等待期限。
 const LIMIT: Duration = Duration::from_millis(80);
@@ -51,11 +48,12 @@ fn metrics(dpi: u32) -> Result<MINMAXINFO, &'static str> {
     Ok(seed)
 }
 
-pub fn allows(
+pub fn checked_goal(
     target: &Target,
     goal: Rect,
+    check: Check,
     still_current: impl Fn() -> bool,
-) -> Result<bool, &'static str> {
+) -> Result<Option<Rect>, &'static str> {
     let privilege = self_process_privilege().map_err(|_| UNKNOWN)?;
     if privilege.integrity != IntegrityLevel::MEDIUM || privilege.ui_access {
         return Err(UNKNOWN);
@@ -63,8 +61,17 @@ pub fn allows(
     let WindowFrame::Current(frame) = target.snap.frame else {
         return Err(STALE);
     };
-    // current 已核实 DWM 边框。与最终 SetWindowPos 使用同一换算，不能直接拿可见宽高比较。
-    let outer = outer_for_visible(goal, frame.margins).map_err(|_| UNKNOWN)?;
+    resolve(
+        &target.layout,
+        goal,
+        check,
+        frame.outer,
+        frame.margins,
+        || ask(target, still_current),
+    )
+}
+
+fn ask(target: &Target, still_current: impl Fn() -> bool) -> Result<Reply, &'static str> {
     let dpi = target.layout.dpi as u32;
     let seed = metrics(dpi)?;
     let mut info = seed;
@@ -95,11 +102,9 @@ pub fn allows(
         return Err(STALE);
     }
     let axes = |p: POINT| [p.x, p.y];
-    accepts(
-        frame.outer,
-        outer,
-        axes(seed.ptMinTrackSize),
-        axes(info.ptMinTrackSize),
-        axes(info.ptMaxTrackSize),
-    )
+    Ok(Reply {
+        system: axes(seed.ptMinTrackSize),
+        minimum: axes(info.ptMinTrackSize),
+        maximum: axes(info.ptMaxTrackSize),
+    })
 }

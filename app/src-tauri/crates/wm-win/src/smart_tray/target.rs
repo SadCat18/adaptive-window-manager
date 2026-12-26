@@ -221,12 +221,12 @@ pub enum Effect {
     Skipped(&'static str),
     Uncertain,
     Pending(Box<Target>),
-    Changed(Box<Target>),
+    Changed(Box<Target>, Rect),
 }
 
 // 调用方在调用前保有完整快照。最多写一次，回读不可靠时不做第二次猜测性写入。
 impl Permit<'_> {
-    pub fn apply(&self, before: &Target, goal: Rect, check_minimum: bool) -> Effect {
+    pub fn apply(&self, before: &Target, goal: Rect, check: Option<minimum::Check>) -> Effect {
         const SKIP: &str = "窗口或输入状态变化，未确认调整。";
         let Some(input) = input_tick() else {
             return Effect::Skipped(SKIP);
@@ -236,16 +236,18 @@ impl Permit<'_> {
             before,
             sent: Cell::new(false),
             input,
-            checking: minimum::requested(check_minimum, before.layout.rect(), goal),
+            checking: check.is_some(),
         };
         // 询问与正式写入共用同一输入时间戳，不能把查询期间的接管当成新的起点。
-        if gate.checking {
-            match minimum::allows(before, goal, || gate.can_query()) {
-                Ok(true) => (),
-                Ok(false) => return Effect::BelowMinimum,
+        let goal = if let Some(check) = check {
+            match minimum::checked_goal(before, goal, check, || gate.can_query()) {
+                Ok(Some(checked)) => checked,
+                Ok(None) => return Effect::BelowMinimum,
                 Err(reason) => return Effect::Skipped(reason),
             }
-        }
+        } else {
+            goal
+        };
         let outcome = write_snapshot_rect_no_restore(&before.snap, goal, &gate);
         if !gate.sent.get() {
             return Effect::Skipped(SKIP);
@@ -289,7 +291,7 @@ impl Permit<'_> {
         if after.layout.rect() != goal && outcome.actual() != Some(after.layout.rect()) {
             return uncertain();
         }
-        Effect::Changed(Box::new(after))
+        Effect::Changed(Box::new(after), goal)
     }
 }
 
