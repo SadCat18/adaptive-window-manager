@@ -48,6 +48,21 @@ fn coverage_plateau_permille(bias: DensityBias) -> (i64, i64) {
     }
 }
 
+const AXIS_POINTS: i32 = 130;
+const RATIO_POINTS: i32 = 220;
+const COVERAGE_POINTS: i32 = 260;
+
+/// 仅比较默认外观分，沿用现有整除舍入。达到满分也不能证明应用内容完整。
+pub(super) fn full_visual_score(size: Size, input: &ComfortInput) -> bool {
+    score_size(
+        size,
+        Size::of(input.work_area),
+        input.dpi,
+        None,
+        Default::default(),
+    ) == 2 * AXIS_POINTS + RATIO_POINTS + COVERAGE_POINTS
+}
+
 /// 尺寸舒适度纯评分（0..=1000，无应用名或单一固定比例假设）。
 fn score_size(
     size: Size,
@@ -62,16 +77,16 @@ fn score_size(
     let area_permille = (i64::from(size.width) * i64::from(size.height) * 1000) / work_area_px;
 
     // 1. 逻辑有效尺寸：避免缩成窄条或过矮，也不鼓励无意义贴满。
-    let logical_score =
-        plateau_score(lw, 520, 1520, 520, 130) + plateau_score(lh, 380, 1080, 420, 130);
+    let logical_score = plateau_score(lw, 520, 1520, 520, AXIS_POINTS)
+        + plateau_score(lh, 380, 1080, 420, AXIS_POINTS);
 
     // 2. 宽容的宽高比平台（0.70..=1.95 均属舒适区，避免把所有窗口拉成同一比例）。
     let ratio_milli = (lw * 1000) / lh.max(1);
-    let ratio_score = plateau_score(ratio_milli, 700, 1950, 900, 220);
+    let ratio_score = plateau_score(ratio_milli, 700, 1950, 900, RATIO_POINTS);
 
     // 3. 工作区留白与覆盖率平衡。
     let (cov_lo, cov_hi) = coverage_plateau_permille(preference.density_bias);
-    let coverage_score = plateau_score(area_permille, cov_lo, cov_hi, 380, 260);
+    let coverage_score = plateau_score(area_permille, cov_lo, cov_hi, 380, COVERAGE_POINTS);
 
     // 两种依据独立计分。明确偏好不能覆盖硬约束，也不应因已有舒适区间而失效。
     let comfort_score = active_preferred_band.map_or(0, |band| {
@@ -98,7 +113,7 @@ fn score_size(
 }
 
 /// 某尺寸在工作区内的规范舒适位置锚点（幂等不动点）。
-fn ideal_position(size: Size, work_area: Rect, preference: UserPreference) -> Rect {
+pub(super) fn ideal_position(size: Size, work_area: Rect, preference: UserPreference) -> Rect {
     let free_x = (i64::from(work_area.width) - i64::from(size.width)).max(0);
     let free_y = (i64::from(work_area.height) - i64::from(size.height)).max(0);
     let offset_x = free_x / 2;

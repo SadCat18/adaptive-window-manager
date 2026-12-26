@@ -27,6 +27,7 @@ const EXIT: i32 = 204;
 const ADD: i32 = 206;
 const ITEM: i32 = 207;
 const TRAY: i32 = 208;
+pub(super) const LESS_RESIZE: i32 = 210;
 type Row = (String, String, bool);
 pub(super) const STATUS: i32 = 205;
 const UPDATE: u32 = WM_APP + 10;
@@ -158,7 +159,15 @@ unsafe fn open() -> Result<(), &'static str> {
         [28, 70, 584, 25],
         body,
     )?;
-    label("应用管理", 3, [28, 117, 120, 26], body)?;
+    label("应用管理", 3, [28, 117, 100, 26], body)?;
+    child(
+        w!("BUTTON"),
+        "试调时少改宽高（仅本次运行）",
+        LESS_RESIZE,
+        [134, 108, 320, 36],
+        WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+        body,
+    )?;
     button("添加应用…", ADD, [466, 108, 146, 36])?;
     child(
         w!("LISTBOX"),
@@ -405,6 +414,11 @@ unsafe fn receipt(hwnd: HWND, msg: &str) {
     }
 }
 
+// 原生复选框自己保管勾选状态。仅接受 BST_CHECKED，不读写设置文件。
+unsafe fn less_resize(hwnd: HWND) -> bool {
+    SendDlgItemMessageW(hwnd, LESS_RESIZE, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
+}
+
 unsafe fn command(hwnd: HWND, id: i32) {
     if !key_page::available() && matches!(id, ADD | ITEM | TOGGLE) {
         tray::show(hwnd);
@@ -413,6 +427,15 @@ unsafe fn command(hwnd: HWND, id: i32) {
     }
     match id {
         key_page::OPEN | 300..=317 => key_page::command(hwnd, id),
+        LESS_RESIZE => text(
+            hwnd,
+            STATUS,
+            if less_resize(hwnd) {
+                "试调时尽量少改宽高。只看外框，无法确认内容完整。自动适配不变。"
+            } else {
+                "试调已恢复原建议。自动适配不变。"
+            },
+        ),
         ADD => {
             REQUEST.set(true);
             send(Controller::choices);
@@ -518,7 +541,10 @@ unsafe extern "system" fn proc(hwnd: HWND, event: u32, w: WPARAM, l: LPARAM) -> 
                 ORIGIN.set(raw);
             }
             match action {
-                0 => send(|c| c.fit(raw)),
+                0 => {
+                    let less = less_resize(hwnd);
+                    send(|c| c.fit(raw, less));
+                }
                 1 => send(|c| c.select(raw)),
                 2 => send(|c| c.undo(raw)),
                 _ => REQUEST.set(false),

@@ -5,8 +5,8 @@ use wm_core::{
     auto_fit_policy::{FIRST_PLACEMENT_MAX_DISCOVERY_LAG_MS, FIRST_PLACEMENT_MAX_WAIT_MS},
     frame_geometry::Rect,
     layout::window_comfort::{
-        evaluate_window_comfort, ComfortInput, DecisionKind, DisplayConstraints,
-        EvidenceSufficiency,
+        evaluate_window_comfort, evaluate_window_trial, ComfortError, ComfortInput, ComfortResult,
+        DecisionKind, DisplayConstraints, EvidenceSufficiency,
     },
     window_write::{classify_readback, ReadbackVerdict},
 };
@@ -158,12 +158,28 @@ fn rect([x, y, width, height]: [i32; 4]) -> Rect {
 
 /// 纯视觉建议没有应用内容证据。授权只能决定可否执行，不能替代计算或改变评分。
 pub fn suggest(layout: &Layout) -> Result<Rect, &'static str> {
+    suggest_with(layout, evaluate_window_comfort)
+}
+
+/// 开关只随本次试调请求传入。添加应用和自动判断没有这项输入。
+pub fn suggest_trial(layout: &Layout, less_resize: bool) -> Result<Rect, &'static str> {
+    if less_resize {
+        suggest_with(layout, evaluate_window_trial)
+    } else {
+        suggest(layout)
+    }
+}
+
+fn suggest_with(
+    layout: &Layout,
+    evaluate: fn(&ComfortInput) -> Result<ComfortResult, ComfortError>,
+) -> Result<Rect, &'static str> {
     let error = "无法核实这扇窗的建议，保留原样。";
     if !layout.valid() {
         return Err(error);
     }
     let current = layout.rect();
-    let result = evaluate_window_comfort(&ComfortInput {
+    let result = evaluate(&ComfortInput {
         work_area: rect(layout.area),
         current_frame: current,
         dpi: layout.dpi as u32,
@@ -268,6 +284,35 @@ mod tests {
             dpi: 120,
         }
     }
+    #[test]
+    fn only_explicit_trials_reduce_size_changes_on_adjacent_openings() {
+        // #401 的两扇窗只差 1 px。若自动判断也改用试调建议，旧授权会只命中第一扇。
+        let mut t = Layout {
+            dpi: 96,
+            area: [0, 0, 1920, 1040],
+            frame: [747, 28, 525, 878],
+            ..sample()
+        };
+        let old = rect([346, 95, 1228, 790]);
+        let trial = rect([529, 61, 862, 878]);
+        let rule = Rule::approved(&t, trial);
+        for (height, expected) in [(878, trial), (879, rect([529, 61, 861, 879]))] {
+            t.frame[3] = height;
+            assert_eq!(suggest_trial(&t, true), Ok(expected));
+            assert_eq!(suggest_trial(&t, false), Ok(old));
+            assert_eq!(suggest(&t), Ok(old));
+            assert!(!rule.allows(&t, old));
+            assert_eq!(rule.allows(&t, expected), height == 878);
+        }
+        t.frame = coords(trial);
+        assert_eq!(suggest_trial(&t, true), Ok(trial));
+        t.frame = [3, 3, trial.width, trial.height];
+        let moved = suggest_trial(&t, true).unwrap();
+        assert_ne!(moved, t.rect());
+        assert_eq!(suggest(&t), Ok(moved));
+        assert_eq!([moved.width, moved.height], rule.size);
+    }
+
     #[test]
     fn algorithm_decides_again_for_each_opening() {
         let small = Layout {
