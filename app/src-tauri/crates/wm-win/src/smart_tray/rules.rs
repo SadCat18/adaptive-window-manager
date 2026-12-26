@@ -122,6 +122,45 @@ impl Rule {
                     && self.monitor == t.monitor
                     && self.size == [goal.width, goal.height]))
     }
+
+    // 现行判断结束后才对照同一份开窗外框。只返回面板文字，不提供可执行的目标。
+    pub fn comparison(&self, t: &Layout, goal: Rect) -> Option<String> {
+        if !self.matches(t) || !t.valid() {
+            return None;
+        }
+        let [_, _, w, h] = t.frame;
+        let resize = |r: Rect| (r.width, r.height) != (w, h);
+        let describe = |r: Rect| {
+            if r == t.rect() {
+                return "保持原样".to_owned();
+            }
+            if !resize(r) {
+                return "仅移动".to_owned();
+            }
+            let scope = if self.allows(t, r) {
+                "符合授权"
+            } else {
+                "超出授权"
+            };
+            format!("{} × {}（{scope}）", r.width, r.height)
+        };
+        // 少改宽高只会细化改尺寸的建议，保持和仅挪位置不必再算。
+        let trial = if resize(goal) {
+            suggest_trial(t, true).ok()?
+        } else {
+            goal
+        };
+        let alternative = if trial == goal {
+            "与原建议一致".into()
+        } else {
+            format!(" {}", describe(trial))
+        };
+        Some(format!(
+            "最近对照  ·  起始 {w} × {h}    原建议 {}\r\n少改宽高{alternative}   ·   仅对照，不执行",
+            describe(goal)
+        ))
+    }
+
     // 只解释已匹配但未获准改大小的建议。换屏或缩放也会连带改变工作区，先说主要原因。
     pub fn skipped_resize_note(&self, t: &Layout, goal: Rect) -> String {
         let reason = if self.monitor != t.monitor {
@@ -161,7 +200,7 @@ pub fn suggest(layout: &Layout) -> Result<Rect, &'static str> {
     suggest_with(layout, evaluate_window_comfort)
 }
 
-/// 开关只随本次试调请求传入。添加应用和自动判断没有这项输入。
+/// 试调开关只影响主动操作。自动判断用原建议，结束后再单独计算对照。
 pub fn suggest_trial(layout: &Layout, less_resize: bool) -> Result<Rect, &'static str> {
     if less_resize {
         suggest_with(layout, evaluate_window_trial)
@@ -311,6 +350,57 @@ mod tests {
         assert_ne!(moved, t.rect());
         assert_eq!(suggest(&t), Ok(moved));
         assert_eq!([moved.width, moved.height], rule.size);
+    }
+
+    #[test]
+    fn comparison_checks_each_suggestion_against_the_original_permission() {
+        let mut t = Layout {
+            dpi: 96,
+            area: [0, 0, 1920, 1040],
+            frame: [747, 28, 525, 878],
+            ..sample()
+        };
+        let original = suggest(&t).unwrap();
+        let trial = suggest_trial(&t, true).unwrap();
+        for (approved, first, second) in [
+            (original, "符合授权", "超出授权"),
+            (trial, "超出授权", "符合授权"),
+        ] {
+            let mut rule = Rule::approved(&t, approved);
+            let note = rule.comparison(&t, original).unwrap();
+            let (a, b) = note.split_once("\r\n").unwrap();
+            assert!(a.contains("525 × 878"));
+            assert!(a.contains(&format!("原建议 1228 × 790（{first}）")));
+            assert!(b.contains(&format!("少改宽高 862 × 878（{second}）")));
+            assert!(b.contains("仅对照，不执行"));
+            assert!(!note.contains(&t.name) && !note.contains(&t.class) && !note.contains(&t.key));
+            rule.enabled = false;
+            assert_eq!(rule.comparison(&t, original), None);
+        }
+        let rule = Rule::approved(&t, original);
+        t.frame[3] += 1;
+        assert!(rule.comparison(&t, original).unwrap().contains("861 × 879"));
+        t.class = "OtherWindow".into();
+        assert_eq!(rule.comparison(&t, original), None);
+    }
+
+    #[test]
+    fn comparison_explains_equal_suggestions() {
+        let mut t = Layout {
+            dpi: 96,
+            area: [0, 0, 1440, 840],
+            frame: [7, 73, 430, 748],
+            ..sample()
+        };
+        let goal = suggest(&t).unwrap();
+        let rule = Rule::approved(&t, goal);
+        assert_ne!(t.frame[2], goal.width);
+        let note = |t: &Layout| rule.comparison(t, suggest(t).unwrap()).unwrap();
+        assert!(note(&t).contains("与原建议一致"));
+        t.frame = coords(goal);
+        assert!(note(&t).contains("保持原样"));
+        t.frame = [3, 3, goal.width, goal.height];
+        assert!(note(&t).contains("仅移动"));
     }
 
     #[test]

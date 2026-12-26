@@ -6,7 +6,7 @@ use super::{
     Rect, Size,
 };
 
-/// 仅在用户主动要求少改宽高时调用。保持、仅移动以及展示条件已知的结果不变。
+/// 用于主动试调和只读对照。保持、仅移动以及展示条件已知的结果不变。
 pub fn evaluate_window_trial(input: &ComfortInput) -> Result<ComfortResult, ComfortError> {
     let mut result = evaluate_window_comfort(input)?;
     if result.decision == DecisionKind::VisualSuggestionOnly
