@@ -1,6 +1,8 @@
 //! 尺寸与位置分开判断。先比较就近修正，再看其他可行档位是否值得改变。
 //! 同样的输入条件下把建议框再算一次，应当停在原处。
 
+mod growth;
+
 use crate::frame_geometry::Rect;
 use crate::layout::Size;
 
@@ -141,6 +143,19 @@ pub(super) fn ideal_position(size: Size, work_area: Rect, preference: UserPrefer
     }
 }
 
+fn balanced_position(frame: Rect, area: Rect) -> Rect {
+    let free_x = i64::from(area.width - frame.width);
+    let free_y = i64::from(area.height - frame.height);
+    let m = work_area_margins(frame, area);
+    Rect {
+        x: area.x
+            + m.left
+                .clamp((free_x * 35 / 100) as i32, (free_x * 65 / 100) as i32),
+        y: area.y + m.top.clamp((free_y * 28 / 100) as i32, (free_y / 2) as i32),
+        ..frame
+    }
+}
+
 fn choose_position(input: &ComfortInput, size: Size) -> Rect {
     let area = input.work_area;
     let frame = Rect {
@@ -185,8 +200,6 @@ fn choose_position(input: &ComfortInput, size: Size) -> Rect {
 
     // 单侧偏移可能是用户刻意靠左或靠右。常规窗口只需有一轴平衡，
     // 两轴都偏离时选更短的一次平移，直接落到该轴的舒适边界。
-    let free_x = i64::from(area.width - size.width);
-    let free_y = i64::from(area.height - size.height);
     let threshold = logical_to_px(MIN_MOVE_DIPS, input.dpi) as u32;
     if input.preference.prefer_centered_transient {
         let center = ideal_position(size, area, input.preference);
@@ -196,10 +209,7 @@ fn choose_position(input: &ComfortInput, size: Size) -> Rect {
             frame
         };
     }
-    let x = area.x
-        + m.left
-            .clamp((free_x * 35 / 100) as i32, (free_x * 65 / 100) as i32);
-    let y = area.y + m.top.clamp((free_y * 28 / 100) as i32, (free_y / 2) as i32);
+    let Rect { x, y, .. } = balanced_position(frame, area);
     let dx = x.abs_diff(frame.x);
     let dy = y.abs_diff(frame.y);
     if dx.min(dy) < threshold {
@@ -264,7 +274,11 @@ fn build_result(
 }
 
 /// 执行尺寸与位置综合评估并返回结果。
-pub(crate) fn evaluate_prepared(input: &ComfortInput, plan: PreparedPlan) -> ComfortResult {
+pub(crate) fn evaluate_prepared(
+    input: &ComfortInput,
+    plan: PreparedPlan,
+    less_resize: bool,
+) -> ComfortResult {
     let (verified, nearest, active_preferred_band, mut candidates) = match plan {
         PreparedPlan::Conflict { reason_summary } => {
             return build_result(
@@ -358,11 +372,21 @@ pub(crate) fn evaluate_prepared(input: &ComfortInput, plan: PreparedPlan) -> Com
         Vec::new()
     };
 
-    let frame = if chosen.size == nearest.size {
+    let mut frame = if chosen.size == nearest.size {
         choose_position(input, chosen.size)
     } else {
         ideal_position(chosen.size, input.work_area, preference)
     };
+    if !verified && chosen.size != nearest.size && input.preference == UserPreference::default() {
+        // 先确定各自的目标，再一起收敛。对已经减量的结果重新试调会在刚到满分时换档。
+        let base = frame;
+        if less_resize {
+            frame = super::trial::closer_frame(input, base).unwrap_or(base);
+        }
+        if full_visual_score(chosen.size, input) {
+            frame = growth::ease(input, nearest.size, &candidates, base, frame);
+        }
+    }
     let (decision, code, summary) = if frame == input.current_frame {
         let (code, reason) = if !verified {
             (
