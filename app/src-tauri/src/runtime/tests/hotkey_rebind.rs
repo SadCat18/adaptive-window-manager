@@ -9,6 +9,21 @@ use crate::ipc::types::{HotkeyAction as IpcAction, HotkeyApplyOutcome};
 use super::hotkey_cases::{active_names, b, chord_of, req, saved};
 
 #[test]
+fn shutdown_rejects_hotkey_reads_and_writes_before_resources_close() {
+    let (runtime, rig) = demo_runtime();
+    let saved = rig.store.get_hotkey_bindings().unwrap();
+    let registrations = rig.hotkeys.register_calls();
+    runtime.close_shutdown_admission();
+    let busy = IpcError::busy("shutting_down");
+    assert_eq!(runtime.list_hotkey_bindings_ipc().unwrap_err(), busy);
+    let change = req(vec![b(IpcAction::Fit, Some("Ctrl+Alt+G"))]);
+    assert_eq!(runtime.set_hotkey_bindings_ipc(&change).unwrap_err(), busy);
+    assert_eq!(runtime.register_startup_hotkeys().unwrap_err(), busy);
+    assert_eq!(rig.hotkeys.register_calls(), registrations);
+    assert_eq!(rig.store.get_hotkey_bindings().unwrap(), saved);
+}
+
+#[test]
 fn set_hotkey_swap_applied() {
     let (runtime, rig) = demo_runtime();
     let response = runtime
