@@ -480,7 +480,9 @@ unsafe fn popup(hwnd: HWND, ready: bool, actions: Vec<Exception>) {
 
 unsafe extern "system" fn proc(hwnd: HWND, event: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let ready = !STOPPING.get() && !QUESTION.get() && !REQUEST.get();
+    paint::motion::on_surface_event(hwnd, event, w);
     match event {
+        WM_TIMER if w.0 == paint::motion::TIMER => paint::motion::tick(hwnd),
         WM_PAINT | WM_PRINTCLIENT => return paint::render(hwnd, event, w, 0),
         WM_ERASEBKGND => return LRESULT(1),
         WM_LBUTTONDOWN if !STOPPING.get() && !QUESTION.get() => {
