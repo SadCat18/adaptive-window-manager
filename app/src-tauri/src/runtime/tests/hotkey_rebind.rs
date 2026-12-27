@@ -24,6 +24,36 @@ fn shutdown_rejects_hotkey_reads_and_writes_before_resources_close() {
 }
 
 #[test]
+fn shutdown_waits_for_hotkeys_already_registered_but_not_saved() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (runtime, rig) = demo_runtime();
+    let (saving, release) = super::auto_fit_legacy_key::gate_store(&rig.store.put_gate, "hotkeys");
+    let writer = runtime.clone();
+    let pending = std::thread::spawn(move || {
+        writer.set_hotkey_bindings_ipc(&req(vec![b(IpcAction::Fit, Some("Ctrl+Alt+G"))]))
+    });
+    let timeout = Duration::from_secs(5);
+    saving.recv_timeout(timeout).unwrap();
+    let (done, completion) = mpsc::channel();
+    runtime.request_shutdown(move || done.send(()).unwrap());
+    let still_open = rig.hotkeys.active_registered().is_ok()
+        && !rig.store.closed.load(std::sync::atomic::Ordering::SeqCst);
+    release.send(()).unwrap();
+    let result = pending.join().unwrap().unwrap();
+    completion.recv_timeout(timeout).unwrap();
+    assert!(still_open);
+    assert_eq!(result.outcome, HotkeyApplyOutcome::Applied);
+    assert_eq!(
+        chord_of(&result.bindings, IpcAction::Fit).as_deref(),
+        Some("Ctrl+Alt+G")
+    );
+    assert!(rig.hotkeys.active_registered().is_err());
+    assert!(rig.store.closed.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
 fn set_hotkey_swap_applied() {
     let (runtime, rig) = demo_runtime();
     let response = runtime
