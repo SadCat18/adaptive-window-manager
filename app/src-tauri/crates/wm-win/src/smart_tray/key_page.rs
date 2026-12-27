@@ -102,6 +102,7 @@ unsafe fn page(hwnd: HWND, editing: bool) {
     visibility(super::ui::LESS_RESIZE, !editing);
     visibility(super::ui::CHECK_MINIMUM, !editing);
     visibility(super::ui::USE_TRIAL, !editing);
+    visibility(super::ui::TRIAL_HINT, !editing);
     for id in 300..=BACK {
         visibility(id, editing);
     }

@@ -1,6 +1,6 @@
 //! 两项选择本身不改变授权。复用试调需要在已添加的应用上单独确认。
-use super::{selected, send, text, ITEM, REMOVE, REQUEST, ROWS, STATUS, TOGGLE};
-use crate::smart_tray::trials::Choice;
+use super::{selected, send, text, ITEM, REMOVE, REQUEST, ROWS, TOGGLE};
+use crate::smart_tray::trials::{Choice, TrialButton};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
@@ -13,6 +13,7 @@ use windows::{
 pub const LESS_RESIZE: i32 = 210;
 pub const CHECK_MINIMUM: i32 = 211;
 pub const USE_TRIAL: i32 = 212;
+pub const TRIAL_HINT: i32 = 213;
 
 pub(super) fn setup(
     child: impl Fn(PCWSTR, &str, i32, [i32; 4], WINDOW_STYLE, HFONT) -> Result<(), &'static str>,
@@ -44,27 +45,16 @@ unsafe fn checked(hwnd: HWND, id: i32) -> bool {
     SendDlgItemMessageW(hwnd, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
 }
 
-pub(super) unsafe fn changed(hwnd: HWND, id: i32) {
+pub(super) unsafe fn changed(hwnd: HWND) {
     let check = checked(hwnd, CHECK_MINIMUM);
     let less = checked(hwnd, LESS_RESIZE);
     send(|c| c.options(less, check));
-    let hint = if check && less {
-        "对已启用应用试调改大小后，选中它，点「用这次试调…」可让同类新窗也这样判断。"
-    } else if check {
-        "缩小前只询问一次，低于下限或核对失败就不调。自动适配沿用原授权。"
-    } else if less {
-        "试调时尽量少改宽高，无法确认内容完整。自动适配沿用原授权。"
-    } else if id == CHECK_MINIMUM {
-        "已关闭尺寸下限核对。恢复按外框判断。"
-    } else {
-        "试调已恢复原建议。自动适配不变。"
-    };
-    text(hwnd, STATUS, hint);
 }
 
 pub(super) unsafe fn refresh_buttons(hwnd: HWND) {
     let row = selected(hwnd);
-    let choice = row.as_ref().map_or(Choice::Unavailable, |r| r.3);
+    let TrialButton { choice, hint } = row.as_ref().map_or(TrialButton::UNSELECTED, |r| r.3);
+    text(hwnd, TRIAL_HINT, hint);
     for id in [TOGGLE, ITEM, REMOVE, USE_TRIAL] {
         if let Ok(button) = GetDlgItem(hwnd, id) {
             let enabled = match id {
@@ -96,7 +86,7 @@ pub(super) unsafe fn refresh_buttons(hwnd: HWND) {
 }
 
 pub(super) unsafe fn use_trial(hwnd: HWND) {
-    if let Some((key, _, _, choice)) = selected(hwnd) {
+    if let Some((key, _, _, TrialButton { choice, .. })) = selected(hwnd) {
         if choice != Choice::Unavailable {
             REQUEST.set(true);
             send(|c| c.use_trial(key, choice));

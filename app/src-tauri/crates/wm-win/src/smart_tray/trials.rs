@@ -10,6 +10,19 @@ pub enum Choice {
     Revert,
 }
 
+#[derive(Clone, Copy)]
+pub struct TrialButton {
+    pub choice: Choice,
+    pub hint: &'static str,
+}
+
+impl TrialButton {
+    pub const UNSELECTED: Self = Self {
+        choice: Choice::Unavailable,
+        hint: "选中应用，查看同类新窗口能否用这次试调。",
+    };
+}
+
 pub struct Trials<W> {
     pub less: bool,
     pub check: bool,
@@ -93,6 +106,29 @@ impl<W: Copy + Eq + Hash> Trials<W> {
         }
     }
 
+    // 按钮和提示共用同一份状态。仅在不可选时解释原因，点击后的窗口复核仍由工作线程处理。
+    pub fn button(&self, app: &Rule, paused: bool) -> TrialButton {
+        let choice = self.choice(&app.key);
+        let hint = match choice {
+            Choice::Offer => "点「用这次试调…」核对尺寸，确认后才用于同类新窗口。",
+            Choice::Revert => "此应用已启用这次试调，仅在本次运行中对同类新窗口生效。",
+            Choice::Unavailable if !app.enabled => "此应用已停用，启用后才能为新窗口选择试调结果。",
+            Choice::Unavailable if paused => "自动适配已暂停，恢复后才能为新窗口选择试调结果。",
+            Choice::Unavailable if !self.less && !self.check => {
+                "要用这次试调，请先勾选「少改宽高」和「核对尺寸下限」。"
+            }
+            Choice::Unavailable if !self.less => "要用这次试调，还需勾选「试调时少改宽高」。",
+            Choice::Unavailable if !self.check => {
+                "要用这次试调，还需勾选「缩小前向应用核对尺寸下限」。"
+            }
+            Choice::Unavailable if self.samples.values().any(|key| key == &app.key) => {
+                "这款应用有多扇试调窗口，只剩一扇时才能确认。"
+            }
+            Choice::Unavailable => "暂无改过大小的试调可用，窗口合适就保留原样。",
+        };
+        TrialButton { choice, hint }
+    }
+
     // 只有紧接着确认、复核仍指向原窗口时才能生效。关掉再打开选项也不能复活确认框。
     pub fn confirm(&mut self, id: W, agreed: Option<&Layout>, asked: u64, answered: u64) -> bool {
         let Some(after) = agreed else {
@@ -135,6 +171,38 @@ mod tests {
         (before, app, after)
     }
 
+    fn shows(button: TrialButton, choice: Choice, reason: &str) {
+        assert_eq!(button.choice, choice);
+        assert!(button.hint.contains(reason), "{}", button.hint);
+    }
+
+    #[test]
+    fn trial_button_tracks_the_selected_app_and_missing_options() {
+        let (before, mut app, after) = example();
+        let mut state = Trials::new();
+        shows(TrialButton::UNSELECTED, Choice::Unavailable, "选中应用");
+        app.enabled = false;
+        shows(state.button(&app, false), Choice::Unavailable, "已停用");
+        app.enabled = true;
+        shows(state.button(&app, true), Choice::Unavailable, "已暂停");
+        for (less, check, missing) in [
+            (false, false, "「少改宽高」和「核对尺寸下限」"),
+            (true, false, "「缩小前向应用核对尺寸下限」"),
+            (false, true, "「试调时少改宽高」"),
+        ] {
+            state.options(less, check);
+            shows(state.button(&app, false), Choice::Unavailable, missing);
+        }
+        state.options(true, true);
+        assert!(state.offer(1, &app, &before, after.rect(), &after));
+        let mut other = app.clone();
+        other.key = format!("app_{}", "2".repeat(32));
+        shows(state.button(&other, false), Choice::Unavailable, "保留原样");
+        shows(state.button(&app, false), Choice::Offer, "确认后");
+        assert!(state.discard(1));
+        shows(state.button(&app, false), Choice::Unavailable, "暂无");
+    }
+
     #[test]
     fn only_one_exact_resize_can_be_confirmed_and_never_reused() {
         let (before, mut app, after) = example();
@@ -158,18 +226,20 @@ mod tests {
         assert_eq!(state.choice(&app.key), Choice::Offer);
         assert!(state.approved(&app.key).is_none());
         assert!(!state.confirm(1, None, 8, 9));
-        assert_eq!(state.choice(&app.key), Choice::Offer);
+        shows(state.button(&app, false), Choice::Offer, "确认后");
         assert!(state.offer(2, &app, &before, goal, &after));
-        assert_eq!(state.choice(&app.key), Choice::Unavailable);
+        shows(state.button(&app, false), Choice::Unavailable, "多扇");
         assert!(!state.confirm(1, Some(&after), 8, 9));
         assert!(state.discard(2));
+        shows(state.button(&app, false), Choice::Offer, "确认后");
         assert!(!state.confirm(2, Some(&after), 8, 9));
         assert!(!state.confirm(1, Some(&after), 8, 10));
         assert!(state.confirm(1, Some(&after), 8, 9));
-        assert_eq!(state.choice(&app.key), Choice::Revert);
+        shows(state.button(&app, false), Choice::Revert, "已启用");
         assert!(!state.discard(1));
         assert!(state.approved(&app.key).is_some());
         state.reset(&app.key);
+        shows(state.button(&app, false), Choice::Unavailable, "暂无");
         assert!(!state.confirm(1, Some(&after), 10, 11));
         assert!(state.approved(&app.key).is_none());
     }

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{ensure_and_verify_pm_v2, SingleInstanceGuard};
 use options::refresh_buttons;
-pub(super) use options::{CHECK_MINIMUM, LESS_RESIZE, USE_TRIAL};
+pub(super) use options::{CHECK_MINIMUM, LESS_RESIZE, TRIAL_HINT, USE_TRIAL};
 use std::{
     cell::{Cell, RefCell},
     sync::mpsc::{self, Receiver},
@@ -175,18 +175,19 @@ unsafe fn open() -> Result<(), &'static str> {
         w!("LISTBOX"),
         "",
         LIST,
-        [28, 186, 584, 94],
+        [28, 183, 584, 82],
         WS_TABSTOP
             | WS_BORDER
             | WS_VSCROLL
             | WINDOW_STYLE((LBS_NOINTEGRALHEIGHT | LBS_NOTIFY) as u32),
         body,
     )?;
-    button("停用所选", ITEM, [28, 288, 130, 34])?;
-    button("移除", REMOVE, [166, 288, 90, 34])?;
-    button("用这次试调…", USE_TRIAL, [264, 288, 112, 34])?;
-    button("收起到托盘", TRAY, [384, 288, 134, 34])?;
-    button("退出", EXIT, [526, 288, 86, 34])?;
+    button("停用所选", ITEM, [28, 273, 130, 34])?;
+    button("移除", REMOVE, [166, 273, 90, 34])?;
+    button("用这次试调…", USE_TRIAL, [264, 273, 112, 34])?;
+    button("收起到托盘", TRAY, [384, 273, 134, 34])?;
+    button("退出", EXIT, [526, 273, 86, 34])?;
+    label("", TRIAL_HINT, [28, 311, 584, 22], secondary)?;
     label("最近自动开窗", 5, [28, 338, 110, 24], lead)?;
     label("", RECENT_APP, [142, 339, 470, 24], body)?;
     label("", RECENT_RESULT, [28, 364, 584, 26], lead)?;
@@ -550,11 +551,11 @@ unsafe extern "system" fn proc(hwnd: HWND, event: u32, w: WPARAM, l: LPARAM) -> 
             if GetDlgItem(hwnd, id).is_ok_and(|b| b.0 as isize == l.0) {
                 // 原生复选框已自行翻转。在途操作和确认框不能吞掉用户的取消。
                 if matches!(id, LESS_RESIZE | CHECK_MINIMUM) && w.0 >> 16 == 0 {
-                    options::changed(hwnd, id);
-                } else if QUESTION.get() && !(id == TOGGLE && ACTIVE.get()) {
-                    return LRESULT(0);
+                    options::changed(hwnd);
                 } else if id == LIST {
                     refresh_buttons(hwnd);
+                } else if QUESTION.get() && !(id == TOGGLE && ACTIVE.get()) {
+                    return LRESULT(0);
                 } else if w.0 >> 16 == 0
                     && (ready || matches!(id, EXIT | TRAY) || (id == TOGGLE && ACTIVE.get()))
                 {

@@ -3,7 +3,7 @@ use super::{
     recent::{Opening, Recent},
     rules::{self, Rule},
     target::{self, current, foreground, Target},
-    trials::{Choice, Trials},
+    trials::{Choice, TrialButton, Trials},
 };
 use crate::{
     window_actions::monotonic_ms,
@@ -31,7 +31,7 @@ pub enum Trial {
     Adjusted(String),
 }
 
-pub type Row = (String, String, bool, Choice);
+pub type Row = (String, String, bool, TrialButton);
 
 pub enum Notice {
     State(Vec<Row>, bool, bool),
@@ -288,7 +288,7 @@ impl State {
                     r.key.clone(),
                     format!("{state}       {}       已认可 {w} × {h}", r.name),
                     r.enabled,
-                    self.trials.choice(&r.key),
+                    self.trials.button(r, self.paused),
                 )
             })
             .collect();
@@ -469,7 +469,7 @@ impl State {
             Message::Options(less, check) => {
                 if self.trials.options(less, check) {
                     self.refresh();
-                } else if !less || !check {
+                } else {
                     self.report(false);
                 }
             }
