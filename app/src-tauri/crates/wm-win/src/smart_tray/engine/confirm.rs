@@ -79,7 +79,7 @@ impl State {
             .confirm(id, agreed.as_ref(), asked, self.accepted)
         {
             self.refresh();
-            "已启用本次试调方案。只处理同条件的新窗口，点「恢复原授权」可取消。"
+            "已确认刚才的试调，已打开的窗口保持不动。"
         } else if !yes {
             "已取消，原授权不变。"
         } else {
