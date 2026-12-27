@@ -46,10 +46,13 @@ impl Host<'_> {
         self.epoch.is_some() && self.epoch == (self.permission)()
     }
 
-    fn begin_batch(&mut self) -> bool {
+    fn pump_batch<T>(&mut self, pump: impl FnOnce() -> T) -> (T, bool) {
+        // 最后一次 PeekMessage 后仍可能入队旧输入。只能在泵前换代，
+        // 泵后只复核；中途恢复时下一轮仍须丢弃跨代的第一批消息。
         let epoch = (self.permission)();
         let previous = std::mem::replace(&mut self.epoch, epoch);
-        epoch.is_some() && previous == epoch
+        let batch = pump();
+        (batch, self.allowed() && previous == epoch)
     }
 
     fn sample(&mut self, h: HWND, thread: Option<u32>) -> Result<Option<Target>, ()> {
@@ -377,12 +380,10 @@ mod tests {
         assert_eq!(terminal(interrupted, Some(cancelled), true), Ok(cancelled));
     }
 
-    #[test]
-    fn pause_during_sampling_and_fast_resume_reject_the_old_batch() {
-        let epoch = std::cell::Cell::new(Some(0));
-        let mut host = Host {
-            permission: &|| epoch.get(),
-            epoch: epoch.get(),
+    fn host_with_permission(permission: &dyn Fn() -> Option<u64>) -> Host<'_> {
+        Host {
+            permission,
+            epoch: permission(),
             policy: SelectionPolicy {
                 local_only_apps: &[],
                 fullscreen_hint_guaranteed: false,
@@ -393,20 +394,47 @@ mod tests {
             timer: None,
             sampled: HWND::default(),
             targets: None,
-        };
-        assert!(host.begin_batch());
+        }
+    }
+
+    #[test]
+    fn queued_after_the_last_peek_during_pause_cannot_replay_on_resume() {
+        for initial in [Some(0), None] {
+            let epoch = std::cell::Cell::new(initial);
+            let permission = || epoch.get();
+            let mut host = host_with_permission(&permission);
+            let mut queued = None;
+            let empty = host.pump_batch(|| {
+                let drained = queued.take();
+                epoch.set(None);
+                queued = Some("paused");
+                epoch.set(Some(1));
+                drained
+            });
+            assert_eq!(empty, (None, false));
+            assert_eq!(host.pump_batch(|| queued.take()), (Some("paused"), false));
+            assert_eq!(host.pump_batch(|| Some("fresh")), (Some("fresh"), true));
+        }
+    }
+
+    #[test]
+    fn pause_during_sampling_and_fast_resume_reject_the_old_batch() {
+        let epoch = std::cell::Cell::new(Some(0));
+        let permission = || epoch.get();
+        let mut host = host_with_permission(&permission);
+        assert!(host.pump_batch(|| ()).1);
         epoch.set(None);
         assert!(!host.allowed());
         epoch.set(Some(1));
         assert!(!host.allowed());
-        assert!(!host.begin_batch());
-        assert!(host.begin_batch());
+        assert!(!host.pump_batch(|| ()).1);
+        assert!(host.pump_batch(|| ()).1);
         epoch.set(None);
-        assert!(!host.begin_batch());
-        assert!(!host.begin_batch());
+        assert!(!host.pump_batch(|| ()).1);
+        assert!(!host.pump_batch(|| ()).1);
         epoch.set(Some(2));
-        assert!(!host.begin_batch());
-        assert!(host.begin_batch());
+        assert!(!host.pump_batch(|| ()).1);
+        assert!(host.pump_batch(|| ()).1);
     }
 
     #[test]

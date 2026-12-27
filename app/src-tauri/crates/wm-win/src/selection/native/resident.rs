@@ -76,14 +76,16 @@ fn worker(
 ) -> Result<(), Error> {
     let mut keys = vec![];
     let mut notice = Flash::default();
+    let permission: &dyn Fn() -> Option<u64> = match &control {
+        Some(control) => control.permission,
+        None => &|| Some(0),
+    };
+    // 固定入口一经注册就可能收键，首批也要覆盖注册期间的暂停与恢复。
+    let epoch = permission();
     let result = if register(&mut receiver, &mut keys, targets.is_some()) {
-        let permission: &dyn Fn() -> Option<u64> = match &control {
-            Some(control) => control.permission,
-            None => &|| Some(0),
-        };
         let host = Host {
             permission,
-            epoch: permission(),
+            epoch,
             policy: SelectionPolicy {
                 local_only_apps: apps,
                 fullscreen_hint_guaranteed: false,
@@ -192,13 +194,15 @@ fn drive(
         }
         let cycle_ready = cycles.as_mut().is_some_and(|keys| keys.poll());
         let cycle_window = cycles.as_ref().map(|keys| keys.window()).transpose()?;
-        let (batch, msg) = events::pump_for(receiver, cycle_window).ok_or(Error::Observer)?;
+        let (pumped, allowed) = s
+            .host
+            .pump_batch(|| events::pump_for(receiver, cycle_window));
+        let (batch, msg) = pumped.ok_or(Error::Observer)?;
         if stop() {
             break;
         }
         // 暂停期间仍响应设置和窗口销毁。跨越暂停/恢复的整批输入均不可重放。
         let current = unsafe { GetForegroundWindow() };
-        let allowed = s.host.begin_batch();
         if !allowed {
             cancel(s, g);
             tabs.withdraw()?;
