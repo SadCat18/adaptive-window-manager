@@ -2,7 +2,7 @@
 mod resident;
 mod tabs;
 mod targets;
-pub use resident::{run_groups, run_selection_check};
+pub use resident::{run_groups, run_selection_check, GroupCommand, GroupControl};
 mod desktop;
 mod events;
 mod hint;
@@ -30,6 +30,8 @@ pub enum Error {
 }
 
 struct Host<'a> {
+    permission: &'a dyn Fn() -> Option<u64>,
+    epoch: Option<u64>,
     policy: SelectionPolicy<'a>,
     source: ForegroundSource,
     hint: Hint,
@@ -40,6 +42,16 @@ struct Host<'a> {
 }
 
 impl Host<'_> {
+    fn allowed(&self) -> bool {
+        self.epoch.is_some() && self.epoch == (self.permission)()
+    }
+
+    fn begin_batch(&mut self) -> bool {
+        let epoch = (self.permission)();
+        let previous = std::mem::replace(&mut self.epoch, epoch);
+        epoch.is_some() && previous == epoch
+    }
+
     fn sample(&mut self, h: HWND, thread: Option<u32>) -> Result<Option<Target>, ()> {
         if self.targets.as_ref().is_some_and(|t| !t.contains(h)) {
             return Ok(Some(Target::Excluded));
@@ -75,6 +87,9 @@ impl SelectionHost for Host<'_> {
     }
 
     fn show_count_and_escape_no_activate(&mut self, count: usize) -> bool {
+        if !self.allowed() {
+            return false;
+        }
         let before = unsafe { GetForegroundWindow() };
         self.hint.show(count, || {
             if before != self.sampled {
@@ -107,6 +122,7 @@ impl SelectionHost for Host<'_> {
             && events::quiet(|h| h == self.sampled || self.source.tracks(h))
             && unsafe { GetForegroundWindow() } == self.sampled
             && !matches!(sample, Some(Target::FullscreenBlocked))
+            && self.allowed()
         {
             super::Commit::Stable(verified(sample))
         } else {
@@ -155,6 +171,8 @@ fn worker(apps: &[String]) -> Result<Snapshot, Error> {
         }
     };
     let host = Host {
+        permission: &|| Some(0),
+        epoch: Some(0),
         policy: SelectionPolicy {
             local_only_apps: apps,
             fullscreen_hint_guaranteed: false,
@@ -357,6 +375,38 @@ mod tests {
             Err(Error::Cleanup)
         );
         assert_eq!(terminal(interrupted, Some(cancelled), true), Ok(cancelled));
+    }
+
+    #[test]
+    fn pause_during_sampling_and_fast_resume_reject_the_old_batch() {
+        let epoch = std::cell::Cell::new(Some(0));
+        let mut host = Host {
+            permission: &|| epoch.get(),
+            epoch: epoch.get(),
+            policy: SelectionPolicy {
+                local_only_apps: &[],
+                fullscreen_hint_guaranteed: false,
+            },
+            source: ForegroundSource::default(),
+            hint: Hint::default(),
+            clock: Instant::now(),
+            timer: None,
+            sampled: HWND::default(),
+            targets: None,
+        };
+        assert!(host.begin_batch());
+        epoch.set(None);
+        assert!(!host.allowed());
+        epoch.set(Some(1));
+        assert!(!host.allowed());
+        assert!(!host.begin_batch());
+        assert!(host.begin_batch());
+        epoch.set(None);
+        assert!(!host.begin_batch());
+        assert!(!host.begin_batch());
+        epoch.set(Some(2));
+        assert!(!host.begin_batch());
+        assert!(host.begin_batch());
     }
 
     #[test]
