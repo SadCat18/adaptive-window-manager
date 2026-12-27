@@ -226,6 +226,34 @@ mod tests {
     }
 
     #[test]
+    fn one_pixel_near_an_edge_does_not_switch_the_axis_of_a_large_move() {
+        for evaluate in [evaluate_window_comfort, evaluate_window_trial] {
+            for (a, b) in [
+                ([1006, 420, 895, 570], [1007, 420, 895, 570]),
+                ([1007, 420, 895, 570], [1007, 420, 895, 571]),
+                ([1000, 465, 878, 566], [1000, 465, 878, 567]),
+            ] {
+                let [first, next] = [a, b].map(|r| {
+                    let mut input = sample([1920, 1040], r, 96);
+                    input.current_frame = evaluate(&input).unwrap().recommended_frame;
+                    assert_eq!(
+                        evaluate(&input).unwrap().decision,
+                        DecisionKind::KeepOriginal
+                    );
+                    input.current_frame
+                });
+                assert!(
+                    edges(first)
+                        .into_iter()
+                        .zip(edges(next))
+                        .all(|(x, y)| x.abs_diff(y) <= 8),
+                    "{a:?} -> {b:?}: {first:?} -> {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn growing_less_does_not_move_farther() {
         let input = sample([1410, 1410], [20, 66, 535, 172], 120);
         let base = evaluate_window_comfort(&input).unwrap().recommended_frame;
