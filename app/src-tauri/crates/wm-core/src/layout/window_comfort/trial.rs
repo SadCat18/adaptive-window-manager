@@ -144,9 +144,12 @@ mod tests {
         }
     }
 
+    fn edges(r: Rect) -> [i32; 6] {
+        [r.x, r.y, r.x + r.width, r.y + r.height, r.width, r.height]
+    }
+
     #[test]
     fn nearby_sizes_do_not_jump_to_a_large_window() {
-        let edges = |r: Rect| [r.x, r.y, r.x + r.width, r.y + r.height, r.width, r.height];
         let floor = Size {
             width: 896,
             height: 570,
@@ -191,6 +194,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nearby_sizes_preserve_an_edge_or_a_single_axis_move() {
+        for evaluate in [evaluate_window_comfort, evaluate_window_trial] {
+            for (x, y) in [(1000, 465), (0, 0), (60, 440), (1007, 420)] {
+                let mut previous = None;
+                for width in 796..=996.min(1920 - x) {
+                    let mut input = sample([1920, 1040], [x, y, width, 570], 96);
+                    let frame = evaluate(&input).unwrap().recommended_frame;
+                    if let Some(last) = previous {
+                        let limit = if width == 897 { 4 } else { 24 };
+                        assert!(
+                            edges(last)
+                                .into_iter()
+                                .zip(edges(frame))
+                                .all(|(a, b)| a.abs_diff(b) <= limit),
+                            "{x},{y} at {width}: {last:?} -> {frame:?}"
+                        );
+                    }
+                    previous = Some(frame);
+                    input.current_frame = frame;
+                    assert_eq!(
+                        evaluate(&input).unwrap().decision,
+                        DecisionKind::KeepOriginal
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn growing_less_does_not_move_farther() {
+        let input = sample([1410, 1410], [20, 66, 535, 172], 120);
+        let base = evaluate_window_comfort(&input).unwrap().recommended_frame;
+        let trial = evaluate_window_trial(&input).unwrap().recommended_frame;
+        assert!(trial.height < base.height);
+        assert!((20..=base.x).contains(&trial.x));
+        assert!((66..=base.y).contains(&trial.y));
     }
 
     #[test]
