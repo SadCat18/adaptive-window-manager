@@ -114,13 +114,19 @@ impl Rule {
     pub fn matches(&self, t: &Layout) -> bool {
         self.enabled && self.key == t.key && self.name == t.name && self.class == t.class
     }
+    pub fn same_display(&self, t: &Layout) -> bool {
+        self.area == t.area && self.dpi == t.dpi && self.monitor == t.monitor
+    }
+
+    // 本次试调授权无“只移位置”的豁免，重算后的结果也必须逐轴完全相等。
+    pub fn accepts_trial(&self, t: &Layout, goal: Rect) -> bool {
+        self.matches(t) && self.same_display(t) && self.size == [goal.width, goal.height]
+    }
+
     pub fn allows(&self, t: &Layout, goal: Rect) -> bool {
         self.matches(t)
             && ((goal.width, goal.height) == (t.frame[2], t.frame[3])
-                || (self.area == t.area
-                    && self.dpi == t.dpi
-                    && self.monitor == t.monitor
-                    && self.size == [goal.width, goal.height]))
+                || (self.same_display(t) && self.size == [goal.width, goal.height]))
     }
 
     // 现行判断结束后才对照同一份开窗外框。只返回面板文字，不提供可执行的目标。
@@ -191,7 +197,7 @@ pub fn suggest(layout: &Layout) -> Result<Rect, &'static str> {
     suggest_with(layout, evaluate_window_comfort)
 }
 
-/// 试调开关只影响主动操作。自动判断用原建议，结束后再单独计算对照。
+/// 原授权继续使用原建议，只有明确认可的试调方案才将少改结果用于自动判断。
 pub fn suggest_trial(layout: &Layout, less_resize: bool) -> Result<Rect, &'static str> {
     if less_resize {
         suggest_with(layout, evaluate_window_trial)

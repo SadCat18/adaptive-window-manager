@@ -1,10 +1,15 @@
 //! 只有主动试调和已授权的新窗可进入写入路径。撤销保留操作前的精确状态。
 use super::{rules, NewWindow, Notice, State, Trial, Undo};
-use crate::smart_tray::target::{current, foreground, Effect, Permit};
+use crate::smart_tray::target::{current, foreground, Effect, Permit, Target};
 use crate::{window_actions::monotonic_ms, window_observation::ObservedWindow};
 use std::{sync::atomic::Ordering, thread};
 
 const TOO_SMALL: &str = "建议低于应用的尺寸下限，未调整。";
+
+enum Source<'a> {
+    Manual,
+    Opening((u64, u64, u64), Option<&'a rules::Rule>),
+}
 
 impl State {
     pub(super) fn opened(&mut self, n: NewWindow) -> Result<(), &'static str> {
@@ -37,6 +42,20 @@ impl State {
         else {
             return Ok(());
         };
+        let timing = (enabled, n.appeared, n.observed);
+        // 明确选择后的每个分支都就此结束，即使这次无法执行也不能退回原授权。
+        if let Some(trial) = self.trials.approved(&n.key).cloned() {
+            let [_, _, w, h] = original.layout.frame;
+            let [aw, ah] = trial.size;
+            let result = self.open_trial(n.window, original, timing, &trial);
+            let details = result.is_ok().then(|| (
+                trial.name.as_str(),
+                format!("起始 {w} × {h}    本次认可 {aw} × {ah}\r\n按新窗重新判断，只在相同显示条件下使用。")
+            ));
+            let status = result.unwrap_or_else(str::to_owned);
+            self.report_automatic(format!("本次试调 · {status}"), details);
+            return Ok(());
+        }
         let rule = &self.layouts[index];
         let goal = rules::suggest(&original.layout)?;
         let before = original.layout.clone();
@@ -45,12 +64,7 @@ impl State {
         } else if goal == before.rect() {
             "保留原样  ·  没有明显改善".to_owned()
         } else {
-            match self.apply(
-                n.window,
-                original,
-                goal,
-                Some((enabled, n.appeared, n.observed)),
-            )? {
+            match self.apply(n.window, original, goal, Source::Opening(timing, None))? {
                 Some(result) => result,
                 None => TOO_SMALL.to_owned(),
             }
@@ -65,12 +79,37 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn fit(&mut self, raw: usize, less_resize: bool) -> Result<Trial, &'static str> {
+    fn open_trial(
+        &mut self,
+        instance: ObservedWindow,
+        original: Target,
+        timing: (u64, u64, u64),
+        trial: &rules::Rule,
+    ) -> Result<String, &'static str> {
+        let before = &original.layout;
+        let goal = rules::suggest_trial(before, true)?;
+        if !trial.matches(before) || !trial.same_display(before) {
+            return Ok(trial.skipped_resize_note(before, goal));
+        }
+        if goal == before.rect() {
+            return Ok("保留原样  ·  没有明显改善".into());
+        }
+        Ok(self
+            .apply(
+                instance,
+                original,
+                goal,
+                Source::Opening(timing, Some(trial)),
+            )?
+            .unwrap_or_else(|| "未调整  ·  应用下限内没有合适的建议".into()))
+    }
+
+    pub(super) fn fit(&mut self, raw: usize) -> Result<Trial, &'static str> {
         let original = current(raw, &self.root, false)?;
         if foreground() != raw {
             return Err("前台窗口已经改变。");
         }
-        let goal = rules::suggest_trial(&original.layout, less_resize)?;
+        let goal = rules::suggest_trial(&original.layout, self.trials.less)?;
         // 无需改窗时直接给出结论，避免为一次保持原样而安装观察器。
         if goal == original.layout.rect() {
             return Ok(Trial::Kept);
@@ -81,7 +120,7 @@ impl State {
             .as_ref()
             .and_then(|w| w.tracked_instance(original.snap.identity).ok().flatten())
             .ok_or("无法确认这扇窗的身份，未调整。")?;
-        self.apply_once(instance, original, goal, None, less_resize)?
+        self.apply(instance, original, goal, Source::Manual)?
             .map(Trial::Adjusted)
             .ok_or(TOO_SMALL)
     }
@@ -90,35 +129,27 @@ impl State {
     fn apply(
         &mut self,
         instance: ObservedWindow,
-        original: crate::smart_tray::target::Target,
+        original: Target,
         goal: wm_core::frame_geometry::Rect,
-        timing: Option<(u64, u64, u64)>,
-    ) -> Result<Option<String>, &'static str> {
-        // 自动开窗只许否决已授权的建议，不能换成另一个尺寸。
-        self.apply_once(instance, original, goal, timing, false)
-    }
-
-    fn apply_once(
-        &mut self,
-        instance: ObservedWindow,
-        original: crate::smart_tray::target::Target,
-        goal: wm_core::frame_geometry::Rect,
-        timing: Option<(u64, u64, u64)>,
-        less_resize: bool,
+        source: Source<'_>,
     ) -> Result<Option<String>, &'static str> {
         use crate::smart_tray::minimum;
+        let (timing, trial) = match source {
+            Source::Manual => (None, None),
+            Source::Opening(timing, trial) => (Some(timing), trial),
+        };
         let before = &original.layout;
         if let Some(record) = self.undo.get(&instance) {
             if timing.is_some() || record.applied.as_ref() == Some(&original) {
                 return Err("这扇窗口已有一次调整，请先撤销。");
             }
             // 旧快照不再可撤销，只有用户再次主动试调才可将手调后的当前状态作为新起点。
-            self.undo.remove(&instance);
+            self.remove_undo(instance);
         }
         let check = minimum::policy(
-            self.check_minimum,
-            less_resize,
-            timing.is_some(),
+            self.trials.check,
+            self.trials.less,
+            timing.is_some() && trial.is_none(),
             before.rect(),
             goal,
         );
@@ -137,7 +168,14 @@ impl State {
             original,
             applied: None,
         });
-        match permit.apply(&entry.original, goal, check) {
+        match permit.apply(&entry.original, goal, check, trial) {
+            Effect::OutsideTrial(final_goal) => {
+                self.undo.remove(&instance);
+                Ok(Some(format!(
+                    "未调整  ·  建议 {} × {} 与认可尺寸不同",
+                    final_goal.width, final_goal.height
+                )))
+            }
             Effect::BelowMinimum => {
                 self.undo.remove(&instance);
                 Ok(None)
@@ -163,6 +201,21 @@ impl State {
                 let [_, _, w, h] = entry.original.layout.frame;
                 if (requested.width, requested.height) == (w, h) {
                     return Ok(Some("已调整位置，大小不变".to_owned()));
+                }
+                if timing.is_none() && self.generation.load(Ordering::Acquire) == self.accepted {
+                    let before = &entry.original.layout;
+                    if let (Some(after), Some(app)) = (
+                        entry.applied.as_ref(),
+                        self.layouts.iter().find(|r| r.matches(before)),
+                    ) {
+                        if self.active.contains_key(&before.key)
+                            && self
+                                .trials
+                                .offer(instance, app, before, requested, &after.layout)
+                        {
+                            self.report(false);
+                        }
+                    }
                 }
                 let result = if requested == goal {
                     "已调整"
@@ -190,6 +243,7 @@ impl State {
             return Err("当前窗口没有可撤销的调整。");
         };
         if record.applied.as_ref() != Some(&now) || foreground() != raw {
+            self.discard_sample(instance);
             return Err("窗口已变化或状态不明，未覆盖当前布局。");
         }
         let permit = Permit {
@@ -202,15 +256,15 @@ impl State {
         };
         let goal = record.original.layout.rect();
         // 撤销只恢复已核实的原始快照，不询问、不替换目标。
-        match permit.apply(&now, goal, None) {
+        match permit.apply(&now, goal, None, None) {
             Effect::Changed(after, _) if *after == record.original => {
-                self.undo.remove(&instance);
+                self.remove_undo(instance);
                 (self.notify)(Notice::Undone);
                 Ok(())
             }
             Effect::Skipped(_) => Err("未执行撤销。请确认当前窗口未改变，再试一次。"),
             _ => {
-                self.undo.remove(&instance);
+                self.remove_undo(instance);
                 Err("未确认完全恢复，已停止。")
             }
         }

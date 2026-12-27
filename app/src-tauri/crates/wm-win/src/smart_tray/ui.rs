@@ -2,14 +2,15 @@
 mod options;
 
 use super::{
-    engine::{Controller, Notice, Trial},
+    engine::{Controller, Notice, Row, Trial},
     feedback, key_page,
     recent::Opening,
     target::foreground,
     tray,
 };
 use crate::{ensure_and_verify_pm_v2, SingleInstanceGuard};
-pub(super) use options::{CHECK_MINIMUM, LESS_RESIZE};
+use options::refresh_buttons;
+pub(super) use options::{CHECK_MINIMUM, LESS_RESIZE, USE_TRIAL};
 use std::{
     cell::{Cell, RefCell},
     sync::mpsc::{self, Receiver},
@@ -20,7 +21,7 @@ use windows::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
     },
 };
 
@@ -34,7 +35,6 @@ const EXIT: i32 = 204;
 const ADD: i32 = 206;
 const ITEM: i32 = 207;
 const TRAY: i32 = 208;
-type Row = (String, String, bool);
 pub(super) const STATUS: i32 = 205;
 const UPDATE: u32 = WM_APP + 10;
 
@@ -184,6 +184,7 @@ unsafe fn open() -> Result<(), &'static str> {
     )?;
     button("停用所选", ITEM, [28, 288, 130, 34])?;
     button("移除", REMOVE, [166, 288, 90, 34])?;
+    button("用这次试调…", USE_TRIAL, [264, 288, 112, 34])?;
     button("收起到托盘", TRAY, [384, 288, 134, 34])?;
     button("退出", EXIT, [526, 288, 86, 34])?;
     label("最近自动开窗", 5, [28, 338, 110, 24], lead)?;
@@ -192,6 +193,7 @@ unsafe fn open() -> Result<(), &'static str> {
     label("", COMPARISON, [28, 393, 584, 42], secondary)?;
     label("", 4, [28, 444, 584, 42], secondary)?;
     key_page::setup(hwnd, body, heading, child)?;
+    refresh_buttons(hwnd);
     let raw = hwnd.0 as usize;
     let (tx, rx) = mpsc::channel();
     RX.replace(Some(rx));
@@ -265,43 +267,25 @@ unsafe fn selected(hwnd: HWND) -> Option<Row> {
     let i = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
     ROWS.with_borrow(|r| r.get(i).cloned())
 }
-unsafe fn refresh_buttons(hwnd: HWND) {
-    let row = selected(hwnd);
-    for id in [TOGGLE, ITEM, REMOVE] {
-        if let Ok(button) = GetDlgItem(hwnd, id) {
-            let ok = if id == TOGGLE {
-                !ROWS.with_borrow(Vec::is_empty)
-            } else {
-                row.is_some()
-            };
-            let _ = EnableWindow(button, ok);
-        }
-    }
-    text(
-        hwnd,
-        ITEM,
-        if row.is_some_and(|r| !r.2) {
-            "启用所选"
-        } else {
-            "停用所选"
-        },
-    );
-}
 unsafe fn recent(hwnd: HWND, opening: Option<&Opening>) {
     let [app, result, comparison] = Opening::lines(opening);
     text(hwnd, RECENT_APP, app);
     text(hwnd, COMPARISON, comparison);
     text(hwnd, RECENT_RESULT, result);
 }
-unsafe fn entries(hwnd: HWND, rows: Vec<Row>, active: bool) {
-    recent(hwnd, None);
+unsafe fn entries(hwnd: HWND, rows: Vec<Row>, active: bool, reset: bool) {
+    if !reset {
+        ROWS.replace(rows);
+        refresh_buttons(hwnd);
+        return;
+    }
     ACTIVE.set(active);
     let Ok(list) = GetDlgItem(hwnd, LIST) else {
         return;
     };
     let previous = selected(hwnd).map(|r| r.0);
     SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-    for (_, label, _) in &rows {
+    for (_, label, _, _) in &rows {
         let name = HSTRING::from(label);
         SendMessageW(
             list,
@@ -315,6 +299,7 @@ unsafe fn entries(hwnd: HWND, rows: Vec<Row>, active: bool) {
         .position(|r| Some(&r.0) == previous.as_ref())
         .unwrap_or(0);
     SendMessageW(list, LB_SETCURSEL, WPARAM(i), LPARAM(0));
+    recent(hwnd, None);
     text(
         hwnd,
         TOGGLE,
@@ -358,7 +343,15 @@ unsafe fn update(hwnd: HWND, event: Notice) {
             REQUEST.set(yes);
             send(|c| c.confirm(yes));
         }
-        Notice::State(rows, active) => entries(hwnd, rows, active),
+        Notice::State(rows, active, reset) => entries(hwnd, rows, active, reset),
+        Notice::TrialQuestion(msg) => {
+            let yes = question(&msg);
+            send(|c| c.confirm(yes));
+        }
+        Notice::TrialStatus(status) => {
+            REQUEST.set(false);
+            text(hwnd, STATUS, status);
+        }
         Notice::Saved => {
             REQUEST.set(false);
             text(
@@ -450,8 +443,9 @@ unsafe fn command(hwnd: HWND, id: i32) {
                 send(|c| c.enable(enable));
             }
         }
+        USE_TRIAL => options::use_trial(hwnd),
         ITEM | REMOVE => {
-            if let Some((key, label, enabled)) = selected(hwnd) {
+            if let Some((key, label, enabled, _)) = selected(hwnd) {
                 if id == REMOVE {
                     if question(&format!(
                         "移除此应用的自动适配授权？已打开的窗口不变。\n\n{label}"
@@ -545,10 +539,7 @@ unsafe extern "system" fn proc(hwnd: HWND, event: u32, w: WPARAM, l: LPARAM) -> 
                 ORIGIN.set(raw);
             }
             match action {
-                0 => {
-                    let less = options::checked(hwnd, LESS_RESIZE);
-                    send(|c| c.fit(raw, less));
-                }
+                0 => send(|c| c.fit(raw)),
                 1 => send(|c| c.select(raw)),
                 2 => send(|c| c.undo(raw)),
                 _ => REQUEST.set(false),
@@ -560,7 +551,7 @@ unsafe extern "system" fn proc(hwnd: HWND, event: u32, w: WPARAM, l: LPARAM) -> 
                 // 原生复选框已自行翻转。在途操作和确认框不能吞掉用户的取消。
                 if matches!(id, LESS_RESIZE | CHECK_MINIMUM) && w.0 >> 16 == 0 {
                     options::changed(hwnd, id);
-                } else if QUESTION.get() {
+                } else if QUESTION.get() && !(id == TOGGLE && ACTIVE.get()) {
                     return LRESULT(0);
                 } else if id == LIST {
                     refresh_buttons(hwnd);
