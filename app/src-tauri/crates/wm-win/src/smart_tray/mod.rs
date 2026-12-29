@@ -3,6 +3,8 @@
 mod engine;
 #[cfg(windows)]
 mod feedback;
+#[cfg(all(windows, test))]
+pub(crate) use engine::observe::withdrawn_for_test;
 #[cfg(windows)]
 mod key_page;
 mod keys;
@@ -41,6 +43,7 @@ impl crate::tray_session::Publisher {
                 );
                 self.publish(Some(mode), *reset);
             }
+            engine::Notice::Automatic(opening) => self.capture_opening(opening),
             engine::Notice::Stopped => self.publish(None, false),
             _ => {}
         }

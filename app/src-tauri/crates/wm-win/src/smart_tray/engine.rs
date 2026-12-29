@@ -9,10 +9,7 @@ use super::{
 };
 use crate::{
     window_actions::monotonic_ms,
-    window_observation::{
-        ObservationConfig, ObservationEvent, ObservationSink, ObservedWindow,
-        WindowObservationRuntime,
-    },
+    window_observation::{ObservationConfig, ObservedWindow, WindowObservationRuntime},
     window_snapshot::WindowIdentity,
 };
 use std::{
@@ -26,7 +23,8 @@ use std::{
     thread,
     time::Instant,
 };
-use wm_core::auto_fit_policy::{DisplayState, NewWindowOrigin};
+
+pub(super) mod observe;
 
 /// 主动试调只有一个明确的完成通知。自动判断不借用这条通道。
 pub enum Trial {
@@ -74,6 +72,7 @@ enum Message {
     Exception(Exception),
     New(NewWindow),
     Gone(ObservedWindow),
+    CheckHint(observe::Check),
     Choices,
     Choose(Option<usize>),
     Toggle(String, bool),
@@ -91,43 +90,6 @@ enum Message {
     All(bool),
     Forget(String),
     Stop,
-}
-
-struct Sink(Sender<Message>);
-impl ObservationSink for Sink {
-    fn on_observation(&self, event: &ObservationEvent) {
-        match event {
-            ObservationEvent::NewWindowAppeared {
-                window,
-                identity,
-                app_key: Some(key),
-                display_state: DisplayState::Normal,
-                origin: NewWindowOrigin::NewlyAppeared,
-                rect: Some(rect),
-                work_area: Some(area),
-                appeared_at_ms,
-                observed_at_ms,
-                ..
-            } => {
-                let _ = self.0.send(Message::New(NewWindow {
-                    window: *window,
-                    identity: *identity,
-                    key: key.as_str().to_owned(),
-                    frame: rules::coords(*rect),
-                    area: rules::coords(*area),
-                    appeared: *appeared_at_ms,
-                    observed: *observed_at_ms,
-                }));
-            }
-            ObservationEvent::ManualMoveSizeEnded { window, .. } => {
-                let _ = self.0.send(Message::Touched(*window));
-            }
-            ObservationEvent::WindowDestroyed { window } => {
-                let _ = self.0.send(Message::Gone(*window));
-            }
-            _ => {}
-        }
-    }
 }
 
 pub struct Controller {
@@ -192,7 +154,7 @@ impl Controller {
                     };
                     if let Err(e) = state.dispatch_and_sync(event) {
                         if let Some(window) = opening {
-                            state.report_automatic(e.into(), None, None, window);
+                            state.report_automatic(Err(e.into()), None, None, window);
                         } else {
                             (state.notify)(Notice::Problem(e));
                         }
@@ -309,16 +271,23 @@ fn public_apps(root: &std::path::Path) -> impl Fn(&str) -> bool {
 impl State {
     fn report_automatic(
         &mut self,
-        status: String,
+        status: Result<String, String>,
         details: Option<(&str, String)>,
         general_key: Option<&str>,
         window: ObservedWindow,
     ) {
         self.scope
             .judged(general_key.zip(details.as_ref().map(|(name, _)| *name)));
-        let latest = self.recent.replace(status, details);
+        let record = self.undo.get_mut(&window);
+        let outcome = crate::tray_session::AutomaticOutcome::evaluated(
+            status.is_ok(),
+            record.as_ref().map(|r| r.applied.is_some()),
+        );
+        let latest = self
+            .recent
+            .replace(outcome, status.unwrap_or_else(|s| s), details);
         // 回执跟随这一笔撤销，不按名称找窗口，也不强留已被替换的历史结果。
-        if let Some(record) = self.undo.get_mut(&window) {
+        if let Some(record) = record {
             record.opening = latest.clone();
         }
         (self.notify)(Notice::Automatic(latest));
@@ -425,8 +394,14 @@ impl State {
             let mut config = ObservationConfig::for_process(self.watched_pid);
             config.local_only_apps = target::exclusions(&self.root)?;
             self.watch = Some(
-                WindowObservationRuntime::new(config, Arc::new(Sink(self.tx.clone())))
-                    .map_err(|_| "无法启动新窗口观察，未启用。")?,
+                WindowObservationRuntime::new(
+                    config,
+                    Arc::new(observe::Sink {
+                        tx: self.tx.clone(),
+                        withdrawn: AtomicU64::new(0),
+                    }),
+                )
+                .map_err(|_| "无法启动新窗口观察，未启用。")?,
             );
         }
         Ok(())
@@ -450,7 +425,12 @@ impl State {
                 self.remove_undo(w);
                 return Ok(());
             }
+            Message::CheckHint(check) => {
+                self.check_hint(check);
+                return Ok(());
+            }
             Message::Touched(w) => {
+                self.withdraw_hint(w);
                 self.discard_sample(w);
                 return Ok(());
             }
