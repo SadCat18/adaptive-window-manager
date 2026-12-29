@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import "./tray-status.css";
+import { TrayManagement } from "./TrayManagement";
+import { TrayIcon } from "./TrayIcon";
 import type { TauriIpcClient, TrayMode, TrayPolicy } from "./ipc/real";
 
 const messages = {
   pending: ["正在读取", "正在核对本次运行的适配范围。"],
   unavailable: ["未连接", "无法确认，请检查托盘。"],
-  manual: ["自动适配未开启", "全局适配只调整合格新窗口的大小和位置，应用可能记住变化。"],
-  global: ["已开启，等待新窗口", "仅调整合格新窗口。结束全局适配后，本次已启用的单独规则仍生效。"],
-  listed: ["仅适配指定应用", "开启全局后也会评估其他应用的新窗口，不会启用已停用的规则。"],
-  disabled: ["列表中的应用均已停用", "开启全局后仍会跳过已停用的应用。"],
-  paused: ["自动适配已暂停", "恢复前会确认原有适配范围。仅移除长期例外不会恢复自动适配。"],
+  manual: ["自动适配未开启", "应用可能记住新的窗口布局。"],
+  global: ["已开启，等待新窗口", "只在有明显改善时调整合格的新窗口。"],
+  listed: ["仅适配指定应用", "只评估已单独启用的应用的新窗口。"],
+  disabled: ["列表中的应用均已停用", "开启后仍会跳过已停用应用。"],
+  paused: ["自动适配已暂停", "恢复前会请你确认原有的适配范围。"],
 };
 
 type Action = "pause" | "global" | "exceptions" | "memory" | "exclusions";
@@ -45,10 +46,11 @@ function describe(policy: Shown | null, readOnly: boolean) {
   if (readOnly) return ["本次状态 · 只读", title, "无法确认，请检查托盘。"];
   if (policy.memory === "legacy") return ["本次状态 · 只读", title, "无法确认授权期限，请检查托盘。"];
   if (policy.memory === "paused") return ["全局适配 · 重启后仍暂停", title,
-    "确认恢复后，重启适窗也会继续适配。撤回全局授权不会恢复单独规则。"];
-  if (policy.memory === "active") return ["全局适配 · 重启后继续", title,
-    "暂停状态会保留。「始终跳过」可添加或移除长期例外。"];
-  return [mode === "global" ? "全局适配 · 仅本次" : "本次运行", title, hint];
+    "确认恢复后，重启适窗也会继续适配。"];
+  if (policy.memory === "active") return ["全局适配 · 重启后继续", title, hint];
+  if (mode === "global") return ["全局适配 · 仅本次", title, hint];
+  if (mode === "paused") return ["本次运行", title, hint];
+  return ["全局适配 · 未开启", title, hint];
 }
 
 export function TrayStatus({ client }: { client: Source }) {
@@ -177,34 +179,22 @@ export function TrayStatus({ client }: { client: Source }) {
     else submit.current?.(policy, control);
   }
   const [kicker, title, hint] = describe(policy, readOnly);
-  return <main className="app-shell tray-page">
-    <header className="page-header">
-      <h1 className="page-title">智能适配</h1>
-    </header>
-    <section className="card">
-      <div className="tray-state">
-        <svg aria-hidden="true" width="54" height="54" viewBox="0 0 64 64">
-          <path d="M32 15V9" stroke="currentColor" strokeWidth="3"/>
-          <circle cx="32" cy="7" r="4"/>
-          <rect x="5" y="14" width="54" height="43" rx="18"/>
-          <path className="tray-finder" d="M19 23h-3v4m29-4h3v4M16 43v4h3m29-4v4h-3"/>
-          <path className="tray-eyes" d="M25 32v7m14-7v7"/>
-        </svg>
-        <div><div className="tray-kicker">{kicker}</div><h2><span role="status" aria-busy={checking}>{title}</span></h2></div>
-      </div>
-      <p className="card-body">{hint}</p>
-      <div className="button-row" data-count={controls.length}>
-        {controls.map(control => {
-          const primary = control === "pause" && resume;
-          return <button key={control} data-tray-control={control} type="button"
-            className={`button tray-action ${primary ? "button--primary" : "button--secondary"}`}
-            aria-disabled={checking} onClick={() => activate(control)}>
-            {mode === "pending" ? "正在核对…" : labels[control]}
-          </button>;
-        })}
-      </div>
-      <span className="tray-notice" aria-live="polite">{busy && mode !== "pending" ? "正在核对…" : notice}</span>
-    </section>
-    <p className="card-hint">可在托盘暂停或撤销调整。关闭此页后，适窗继续在托盘运行。</p>
-  </main>;
+  function button(control: Control) {
+    if (!controls.includes(control)) return null;
+    return <button key={control} type="button" className="tray-action" data-tray-control={control}
+      aria-disabled={checking} onClick={() => activate(control)}>
+      {mode !== "pending" && control === "pause" && <TrayIcon name={resume ? "play" : "pause"} size={16}/>}
+      {mode === "pending" ? "正在核对…" : labels[control]}
+    </button>;
+  }
+  return <TrayManagement
+    mode={mode} title={title} hint={hint} scope={kicker} checking={checking}
+    notice={busy && mode !== "pending" ? "正在核对…" : notice}
+    remembered={policy?.memory === "active" || policy?.memory === "paused"}
+    actions={{
+      status: button("reconnect") ?? button("pause"),
+      global: button("global"), memory: button("memory"),
+      exceptions: button("exceptions"), exclusions: button("exclusions"),
+    }}
+  />;
 }

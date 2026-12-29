@@ -10,6 +10,18 @@ import fixture from "./ipc/fixtures/smart-tray-pause-v1.json";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
+function actions() {
+  const controls = Array.from(document.querySelectorAll("[data-tray-control]"));
+  expect(controls.length).toBeGreaterThan(0);
+  return controls;
+}
+
+function onlyAction() {
+  const controls = actions();
+  expect(controls).toHaveLength(1);
+  return controls[0];
+}
+
 function source(mode: TrayMode, memory: TrayPolicy["memory"] = "off") {
   const nextMode = vi.fn(async (): Promise<TrayMode> => mode);
   const notices = { refresh: () => {}, invalid: () => {} };
@@ -56,11 +68,11 @@ it("通知先到也不能重复提交，命令完成后重新读取，迟到的�
   client.nextMode.mockResolvedValueOnce("paused");
   await act(async () => client.notices.refresh());
   expect(screen.getByText("自动适配已暂停")).toBeTruthy();
-  expect(screen.getAllByRole("button").every(button => button.getAttribute("aria-disabled") === "true")).toBe(true);
+  expect(actions().every(button => button.getAttribute("aria-disabled") === "true")).toBe(true);
   client.nextMode.mockReturnValueOnce(new Promise(resolve => { stale = resolve; }));
   await act(async () => finish("settled"));
   expect(client.readTrayPolicy).toHaveBeenCalledTimes(3);
-  expect(screen.getAllByRole("button").every(button => button.getAttribute("aria-disabled") === "true")).toBe(true);
+  expect(actions().every(button => button.getAttribute("aria-disabled") === "true")).toBe(true);
   await act(async () => client.notices.refresh());
   await act(async () => stale("paused"));
   expect(screen.getByText("暂停自动适配")).toBeTruthy();
@@ -190,6 +202,7 @@ it("例外不改变全局，结束全局后仍按真实列表展示", async () =
   expect(await screen.findByText("本次运行将跳过这款应用。")).toBeTruthy();
   expect(client.openTrayExceptions).toHaveBeenCalledWith();
   client.nextMode.mockResolvedValueOnce("listed");
+  fireEvent.click(screen.getByRole("button", { name: "自动适配" }));
   fireEvent.click(screen.getByText("结束本次全局"));
   expect(await screen.findByText("仅适配指定应用")).toBeTruthy();
   expect(client.setTrayGlobal).toHaveBeenCalledWith(false);
@@ -212,6 +225,7 @@ it("拒绝开启不误报，确认期间不重复提交", async () => {
 it("命令和回读期间禁用其他操作，例外按钮焦点及本轮反馈不因失效通知丢失", async () => {
   const client = source("global");
   render(<TrayStatus client={client}/>);
+  fireEvent.click(screen.getByRole("button", { name: "自动适配" }));
   const exceptions = await screen.findByText("本次例外");
   exceptions.focus();
   const end = screen.getByText("结束本次全局");
@@ -220,7 +234,7 @@ it("命令和回读期间禁用其他操作，例外按钮焦点及本轮反馈�
   await act(async () => { exceptions.click(); end.click(); });
   expect(document.activeElement).toBe(exceptions);
   expect(screen.queryByText("本次例外")).toBeNull();
-  expect(screen.getByRole("button")).toBe(exceptions);
+  expect(onlyAction()).toBe(exceptions);
   fireEvent.click(exceptions);
   expect(client.openTrayExceptions).toHaveBeenCalledTimes(1);
   expect(client.setTrayGlobal).not.toHaveBeenCalled();
@@ -270,6 +284,7 @@ it("同为 global 也以最新期限显示，只有明确选择才跨重启，�
   render(<TrayStatus client={client}/>);
   await screen.findByText("全局适配 · 仅本次");
   client.readTrayPolicy.mockResolvedValueOnce({ mode: "global", memory: "active" });
+  fireEvent.click(screen.getByRole("button", { name: /自动适配管理/ }));
   fireEvent.click(screen.getByText("重启后继续"));
   await screen.findByText("全局适配 · 重启后继续");
   expect(client.setTrayMemory).toHaveBeenCalledWith(true);
@@ -289,6 +304,7 @@ it("长期暂停可撤权，恢复例外不恢复自动适配", async () => {
   await screen.findByText("全局适配 · 重启后仍暂停");
   expect(screen.queryByText("本次例外")).toBeNull();
   client.openTrayExclusions.mockResolvedValueOnce("restored");
+  fireEvent.click(screen.getByRole("button", { name: "自动适配" }));
   fireEvent.click(screen.getByText("移除长期例外"));
   await screen.findByText("已移除长期例外，其他限制仍有效。");
   expect(client.openTrayExclusions).toHaveBeenCalledWith();
@@ -310,11 +326,12 @@ it("失效通知可改变许可期限，撤权写入失败只提示无法确认"
   expect(client.openTrayExceptions).not.toHaveBeenCalled();
   client.readTrayPolicy.mockResolvedValueOnce({ mode: "global", memory: "active" });
   await act(async () => client.notices.refresh());
+  fireEvent.click(screen.getByRole("button", { name: /自动适配管理/ }));
   client.setTrayMemory.mockResolvedValueOnce("unavailable");
   client.readTrayPolicy.mockResolvedValueOnce({ mode: "unavailable", memory: "unknown" });
   fireEvent.click(screen.getByText("撤回全局授权"));
   await screen.findByText("无法确认，请检查托盘。");
-  expect(screen.getByRole("button").textContent).toBe("重新连接");
+  expect(onlyAction().textContent).toBe("重新连接");
   expect(screen.queryByText(/已停止/)).toBeNull();
 });
 
@@ -323,7 +340,7 @@ it("旧端只读本次状态，读取失败不回退旧接口", async () => {
   client.readTrayPolicy.mockResolvedValueOnce(null);
   render(<TrayStatus client={client}/>);
   await screen.findByText("本次状态 · 只读");
-  expect(screen.getByRole("button").textContent).toBe("重新连接");
+  expect(onlyAction().textContent).toBe("重新连接");
   expect(screen.queryByText(/仅本次|重启后继续/)).toBeNull();
   client.readTrayPolicy.mockRejectedValueOnce(new Error());
   fireEvent.click(screen.getByText("重新连接"));
@@ -336,8 +353,43 @@ it("无法核实例外时说明如何重试，不暗示已清空或恢复", asyn
   const client = source("paused", "paused");
   client.openTrayExclusions.mockResolvedValueOnce("empty");
   render(<TrayStatus client={client}/>);
+  fireEvent.click(screen.getByRole("button", { name: "自动适配" }));
   fireEvent.click(await screen.findByText("移除长期例外"));
   await screen.findByText("例外未变。请打开应用并退出最大化后重试。");
   expect(screen.getByText("全局适配 · 重启后仍暂停")).toBeTruthy();
   expect(client.setTrayPaused).not.toHaveBeenCalled();
+});
+
+it("切换用途不重开订阅，不推测撤销目标或当前按键", async () => {
+  const client = source("listed");
+  render(<TrayStatus client={client}/>);
+  await screen.findByText("仅适配指定应用");
+  expect(screen.getByText("在原生面板查看结果")).toBeTruthy();
+  expect(screen.queryByText("撤销调整")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "快捷键" }));
+  expect(screen.getByText("撤销本窗")).toBeTruthy();
+  expect(screen.queryByText(/Ctrl.*9/)).toBeNull();
+  await act(async () => {
+    client.nextMode.mockResolvedValueOnce("global");
+    client.notices.refresh();
+  });
+  fireEvent.change(screen.getByLabelText("切换页面"), { target: { value: "home" } });
+  expect(screen.getByText("本次例外")).toBeTruthy();
+  expect(client.watchTrayMode).toHaveBeenCalledTimes(1);
+  expect(client.setTrayGlobal).not.toHaveBeenCalled();
+  expect(client.setTrayPaused).not.toHaveBeenCalled();
+});
+
+it("切页不重提正在等待原生确认的命令，拒绝后仍以后台为准", async () => {
+  const client = source("manual");
+  let finish!: (value: PauseOutcome) => void;
+  client.setTrayGlobal.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  render(<TrayStatus client={client}/>);
+  fireEvent.click(await screen.findByText("仅本次开启"));
+  fireEvent.click(screen.getByRole("button", { name: "自动适配" }));
+  fireEvent.click(screen.getByText("仅本次开启"));
+  expect(client.setTrayGlobal).toHaveBeenCalledTimes(1);
+  await act(async () => finish("cancelled"));
+  expect(screen.getByText("已取消。")).toBeTruthy();
+  expect(screen.getByText("自动适配未开启")).toBeTruthy();
 });
