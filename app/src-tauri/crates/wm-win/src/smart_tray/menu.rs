@@ -117,9 +117,9 @@ pub fn items<W: Copy>(
     menu
 }
 
-// 没有托盘就不能藏起唯一可找回的面板。启动时的快捷键错误须先展示原生编辑页。
-pub fn start_on_home(hosted: bool, tray_ready: bool, keys_ready: bool) -> bool {
-    hosted && tray_ready && keys_ready
+// 仅完整回滚的冲突和无效配置可从首页修复。未释放占键、存储和未知错误须展示原生详情。
+pub fn start_on_home(hosted: bool, tray_ready: bool, key_error: Option<&str>) -> bool {
+    hosted && tray_ready && matches!(key_error, None | Some("invalid" | "rejected"))
 }
 
 // 左键和右键的「打开适窗」共用入口。停止期间只允许找回原生面板完成退出。
@@ -163,11 +163,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_host_starts_on_home_unless_recovery_is_needed() {
-        assert!(start_on_home(true, true, true));
-        assert!(!start_on_home(false, true, true));
-        assert!(!start_on_home(true, false, true));
-        assert!(!start_on_home(true, true, false));
+    fn startup_keeps_incomplete_rollback_and_storage_errors_visible() {
+        for error in [None, Some("rejected"), Some("invalid")] {
+            assert!(start_on_home(true, true, error));
+            assert!(!start_on_home(false, true, error));
+            assert!(!start_on_home(true, false, error));
+        }
+        for error in ["restart_required", "failed", "unavailable", "unknown"] {
+            assert!(!start_on_home(true, true, Some(error)));
+        }
     }
 
     #[test]
