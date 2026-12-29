@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const required = ["Windows npm and Cargo checks", "Windows NSIS package check"];
-const query = 'query($number:Int!){repository(owner:"Sprink1eT",name:"adaptive-window-manager"){pullRequest(number:$number){state baseRefName isDraft headRefOid mergeable mergeStateStatus reviewDecision reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{...on CheckRun{name status conclusion workflowRunName:checkSuite{workflowRun{workflow{name}}}}}}}}}}}}}';
+const query = 'query($number:Int!){repository(owner:"Sprink1eT",name:"adaptive-window-manager"){pullRequest(number:$number){state baseRefName isDraft headRefOid autoMergeRequest{enabledAt} mergeQueueEntry{id} mergeable mergeStateStatus reviewDecision reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{...on CheckRun{name status conclusion workflowRunName:checkSuite{workflowRun{workflow{name}}}}}}}}}}}}}';
 
 function snapshot(number) {
   const raw = execFileSync("gh", ["api", "graphql", "-f", "query=" + query, "-F", "number=" + number],
@@ -20,7 +20,11 @@ function complete(connection) {
 export function classify(pr, sha) {
   const stop = reason => ({ state: "stop", reason });
   const wait = reason => ({ state: "wait", reason });
-  if (pr?.state !== "OPEN" || pr.baseRefName !== "main") return stop("非开放或目标不是 main");
+  if (pr?.state !== "OPEN") return stop("非开放 PR");
+  // 先提示已安排的自动操作，避免被其他阻断原因掩盖。
+  if (pr.autoMergeRequest !== null || pr.mergeQueueEntry !== null)
+    return stop("自动合并或合并队列非空或未知，交用户核对");
+  if (pr.baseRefName !== "main") return stop("目标不是 main");
   if (pr.headRefOid !== sha) return stop("提交已变，重核证据");
   if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") return stop("冲突，交原写入者");
   if (pr.mergeStateStatus === "BEHIND") return stop("基线落后，核对影响");
