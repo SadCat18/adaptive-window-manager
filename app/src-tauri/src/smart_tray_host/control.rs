@@ -136,7 +136,7 @@ pub(super) fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
 
 pub(super) fn build(
     builder: WebviewWindowBuilder<'_, tauri::Wry, tauri::AppHandle>,
-) -> tauri::Result<()> {
+) -> tauri::Result<tauri::WebviewWindow> {
     builder
         .on_page_load(|window, event| {
             let native = window.as_ref().window();
@@ -153,8 +153,7 @@ pub(super) fn build(
                 window.state::<Reader>().page_closed();
             }
         })
-        .build()?;
-    Ok(())
+        .build()
 }
 
 fn parse(caller: &str, command: &str, body: &InvokeBody) -> Result<Request, IpcError> {
