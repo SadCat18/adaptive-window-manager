@@ -53,10 +53,10 @@ thread_local! {
 fn drain_commands() {
     loop {
         let command = WORKER.with(|state| {
-            state
-                .try_borrow()
-                .ok()
-                .and_then(|s| s.as_ref().and_then(|worker| worker.commands.try_recv().ok()))
+            state.try_borrow().ok().and_then(|s| {
+                s.as_ref()
+                    .and_then(|worker| worker.commands.try_recv().ok())
+            })
         });
         let Some(command) = command else { break };
         if execute_command(command) {

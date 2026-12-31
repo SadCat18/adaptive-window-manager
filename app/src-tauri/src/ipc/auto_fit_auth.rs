@@ -72,7 +72,10 @@ pub fn logical_fitted_size(
         return None;
     }
     let to_logical = |physical: i32| -> u64 {
-        u64::try_from(wm_core::layout::window_comfort::px_to_logical(physical, dpi)).unwrap_or(1)
+        u64::try_from(wm_core::layout::window_comfort::px_to_logical(
+            physical, dpi,
+        ))
+        .unwrap_or(1)
     };
     Some(FittedSize {
         width: to_logical(physical_width),

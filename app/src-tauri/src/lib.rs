@@ -105,7 +105,11 @@ impl LogSink {
                 return false;
             }
         }
-        let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) else {
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        else {
             return false;
         };
         self.bytes_written = file.metadata().map(|meta| meta.len()).unwrap_or(0);
@@ -172,7 +176,10 @@ mod tests {
 
     #[test]
     fn sanitize_replaces_newlines_and_controls() {
-        assert_eq!(sanitize_log_message("ok\r\nforged\tline\0"), "ok  forged line ");
+        assert_eq!(
+            sanitize_log_message("ok\r\nforged\tline\0"),
+            "ok  forged line "
+        );
     }
 
     #[test]

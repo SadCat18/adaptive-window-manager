@@ -108,10 +108,9 @@ unsafe extern "system" fn win_event_proc(
         WORKER.with(|state| {
             let mut state = state.try_borrow_mut().ok()?;
             let worker = state.as_mut()?;
-            let (events, sample) =
-                worker
-                    .core
-                    .dispatch_timed(event, hwnd, id_object, id_child, event_time);
+            let (events, sample) = worker
+                .core
+                .dispatch_timed(event, hwnd, id_object, id_child, event_time);
             if worker.core.timer_needed && !worker.polling {
                 worker.polling = unsafe { SetTimer(worker.hwnd, LAUNCH_TIMER, POLL_MS, None) } != 0;
                 if !worker.polling {
@@ -162,10 +161,10 @@ unsafe extern "system" fn window_proc(
 fn drain_commands() {
     loop {
         let command = WORKER.with(|state| {
-            state
-                .try_borrow()
-                .ok()
-                .and_then(|s| s.as_ref().and_then(|worker| worker.commands.try_recv().ok()))
+            state.try_borrow().ok().and_then(|s| {
+                s.as_ref()
+                    .and_then(|worker| worker.commands.try_recv().ok())
+            })
         });
         let Some(command) = command else { break };
         if execute_command(command) {

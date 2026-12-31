@@ -80,7 +80,7 @@ impl SnapshotApi for Win32 {
                 &mut user,
             )
         }
-            .map_err(|error| api_error("GetProcessTimes", error.code().0))?;
+        .map_err(|error| api_error("GetProcessTimes", error.code().0))?;
         Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
     }
 

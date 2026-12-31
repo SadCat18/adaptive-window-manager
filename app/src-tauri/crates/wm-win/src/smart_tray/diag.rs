@@ -31,7 +31,11 @@ impl Sink {
                 return false;
             }
         }
-        let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) else {
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        else {
             return false;
         };
         self.bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
