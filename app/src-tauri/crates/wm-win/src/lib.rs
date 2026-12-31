@@ -5,6 +5,8 @@
 
 #[cfg(windows)]
 mod single_instance;
+#[cfg(windows)]
+mod win32_common;
 
 /// 查询 DWM `DWMWA_CLOAKED` 状态：查询失败返回 `None`，由各调用方显式决定
 /// fail-closed 或 fail-open 策略，避免各模块重复实现且语义漂移。

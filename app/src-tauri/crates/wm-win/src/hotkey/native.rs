@@ -1,29 +1,17 @@
-//! Win32 热键后端与消息线程 worker（任务 83a）。
-//!
-//! 为什么手写 `RegisterClassW`/`GetModuleHandleW` 的 FFI 而非用 windows 绑定：
-//! 这两个 API 的类型化绑定由 `Win32_Graphics_Gdi`/`Win32_System_LibraryLoader`
-//! feature 门控，而本任务只允许增开 `KeyboardAndMouse`（IC-4，Gdi 归 83b），
-//! 故类注册用与官方签名等价的本地声明，其余全部走 windows 绑定。
+//! Win32 热键后端与消息线程 worker（任务 83a）：复用 `win32_common` 的消息窗与消息泵。
 
 use std::cell::RefCell;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{
-    GetLastError, SetLastError, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
-};
+use windows::Win32::Foundation::{SetLastError, ERROR_SUCCESS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostQuitMessage,
-    TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_HOTKEY, WNDPROC,
-};
+use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, PostQuitMessage, WM_HOTKEY};
 
 use super::runtime::{Command, CommandReply, HotkeyEventCallback, WM_APP_COMMAND};
 use super::{HotkeyBackend, HotkeyEngine, HotkeyLogger};
+use crate::win32_common::{create_message_window, destroy_message_window, message_loop};
 
 /// 真实后端：组合与 ID 绑到运行时消息窗口句柄上。
 struct Win32HotkeyBackend {
@@ -158,58 +146,6 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// 本地等价声明的 `WNDCLASSW`（字段顺序与官方一致，仅类注册所需）。
-#[repr(C)]
-struct NativeWndClassW {
-    style: u32,
-    wndproc: WNDPROC,
-    class_extra: i32,
-    window_extra: i32,
-    instance: HINSTANCE,
-    icon: *mut c_void,
-    cursor: *mut c_void,
-    background: *mut c_void,
-    menu_name: *const u16,
-    class_name: *const u16,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn RegisterClassW(class: *const NativeWndClassW) -> u16;
-    fn UnregisterClassW(class_name: *const u16, instance: *mut c_void) -> i32;
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
-}
-
-fn module_instance() -> HINSTANCE {
-    HINSTANCE(unsafe { GetModuleHandleW(std::ptr::null()) })
-}
-
-/// 每实例唯一类名：防止同进程多运行时互相顶掉窗口类。
-fn unique_class_name() -> Vec<u16> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-    let name = format!("AdaptiveWM_HotkeyClass_{}_{}", std::process::id(), serial);
-    name.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn message_loop() {
-    let mut message = MSG::default();
-    loop {
-        let fetched = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        if fetched.0 <= 0 {
-            break;
-        }
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-}
-
 /// 消息线程主体：建窗 -> 回报就绪 -> 泵消息 -> 注销热键、毁窗、注销类。
 pub(super) fn run_worker(
     commands: Receiver<Command>,
@@ -217,54 +153,14 @@ pub(super) fn run_worker(
     callback: HotkeyEventCallback,
     ready: Sender<Result<usize, u32>>,
 ) {
-    let class_name = unique_class_name();
-    let class_ptr = class_name.as_ptr();
-    let instance = module_instance();
-    let class = NativeWndClassW {
-        style: 0,
-        wndproc: Some(window_proc),
-        class_extra: 0,
-        window_extra: 0,
-        instance,
-        icon: std::ptr::null_mut(),
-        cursor: std::ptr::null_mut(),
-        background: std::ptr::null_mut(),
-        menu_name: std::ptr::null(),
-        class_name: class_ptr,
-    };
-    let atom = unsafe {
-        SetLastError(ERROR_SUCCESS);
-        RegisterClassW(&class)
-    };
-    if atom == 0 {
-        let _ = ready.send(Err(unsafe { GetLastError() }.0));
-        return;
-    }
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(class_ptr),
-            PCWSTR(class_ptr),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            None,
-            instance,
-            None,
-        )
-    };
-    let hwnd = match hwnd {
-        Ok(hwnd) => hwnd,
-        Err(error) => {
-            let code = crate::win32_error_code(error);
-            let _ = unsafe { UnregisterClassW(class_ptr, instance.0) };
-            let _ = ready.send(Err(code));
-            return;
-        }
-    };
+    let (hwnd, class_name, instance) =
+        match create_message_window("AdaptiveWM_HotkeyClass", Some(window_proc)) {
+            Ok(created) => created,
+            Err(code) => {
+                let _ = ready.send(Err(code));
+                return;
+            }
+        };
     WORKER.with(|state| {
         *state.borrow_mut() = Some(WorkerState {
             engine: HotkeyEngine::new(Win32HotkeyBackend { hwnd }),
@@ -281,6 +177,5 @@ pub(super) fn run_worker(
             let _ = worker.engine.unregister_all(worker.logger.as_ref());
         }
     });
-    let _ = unsafe { DestroyWindow(hwnd) };
-    let _ = unsafe { UnregisterClassW(class_ptr, instance.0) };
+    destroy_message_window(hwnd, &class_name, instance);
 }
