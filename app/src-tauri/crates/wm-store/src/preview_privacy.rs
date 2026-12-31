@@ -68,7 +68,7 @@ mod tests {
         assert!(names.iter().any(|s| s == "notes.exe"));
         assert!(names.iter().any(|s| s == "browser.exe"));
         assert_eq!(std::fs::read(path).unwrap(), previous);
-        std::fs::write(settings, b"invalid").unwrap();
+        std::fs::write(&settings, b"invalid").unwrap();
         assert!(read_preview_exclusions(&root).is_err());
         std::fs::write(settings, vec![b' '; MAX_LEGACY_SETTINGS_BYTES as usize + 1]).unwrap();
         assert!(read_preview_exclusions(&root).is_err());
