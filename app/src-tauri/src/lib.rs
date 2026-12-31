@@ -76,6 +76,11 @@ impl LogSink {
     }
 
     fn write_raw_bytes(&mut self, bytes: &[u8]) {
+        // 日志文件或目录若被外部删改，必须丢弃旧句柄并重建目录/文件。
+        if self.file.is_some() && !self.path.exists() {
+            self.file = None;
+            self.bytes_written = 0;
+        }
         if self.file.is_none() && !self.open_file() {
             return;
         }
@@ -92,10 +97,18 @@ impl LogSink {
         };
         if file.write_all(bytes).is_ok() {
             self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
-        } else {
-            // 句柄失效（例如文件被外部删改）时清空，下次写入尝试重开。
-            self.file = None;
-            self.bytes_written = 0;
+            return;
+        }
+        // 句柄失效时重开一次并重试写入，避免丢掉当前行。
+        self.file = None;
+        self.bytes_written = 0;
+        if !self.open_file() {
+            return;
+        }
+        if let Some(file) = self.file.as_mut() {
+            if file.write_all(bytes).is_ok() {
+                self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+            }
         }
     }
 

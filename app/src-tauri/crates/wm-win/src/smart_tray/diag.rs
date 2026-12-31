@@ -74,6 +74,11 @@ impl Sink {
             .collect();
         let line = format!("[{seconds}] {sanitized}\n");
         let bytes = line.as_bytes();
+        // 日志文件或目录若被外部删改，丢弃旧句柄并重建目录/文件。
+        if self.file.is_some() && !self.path.exists() {
+            self.file = None;
+            self.bytes_written = 0;
+        }
         if self.file.is_none() && !self.open() {
             return;
         }
@@ -90,9 +95,17 @@ impl Sink {
         };
         if file.write_all(bytes).is_ok() {
             self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
-        } else {
-            self.file = None;
-            self.bytes_written = 0;
+            return;
+        }
+        self.file = None;
+        self.bytes_written = 0;
+        if !self.open() {
+            return;
+        }
+        if let Some(file) = self.file.as_mut() {
+            if file.write_all(bytes).is_ok() {
+                self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+            }
         }
     }
 }
