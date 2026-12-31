@@ -7,7 +7,6 @@ use windows::core::PWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, SetLastError, BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -111,16 +110,7 @@ impl ObservationApi for NativeObservationApi {
     }
 
     fn is_cloaked(&self, hwnd: HWND) -> Option<bool> {
-        let mut cloaked: u32 = 0;
-        let result = unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                std::ptr::from_mut(&mut cloaked).cast(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        };
-        result.ok().map(|()| cloaked != 0)
+        crate::window_cloaked(hwnd)
     }
 
     fn work_area(&self, hwnd: HWND, identity: &WindowIdentity) -> Option<Rect> {

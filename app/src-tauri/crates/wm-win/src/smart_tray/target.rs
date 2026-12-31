@@ -210,7 +210,23 @@ impl Gate<'_> {
 }
 
 impl WindowWriteLogger for Gate<'_> {
-    fn record_window_write(&self, _: &WindowWriteLogEntry) {}
+    fn record_window_write(&self, entry: &WindowWriteLogEntry) {
+        let format_rect = |rect: Option<Rect>| match rect {
+            Some(r) => format!("{},{},{},{}", r.x, r.y, r.width, r.height),
+            None => "none".to_owned(),
+        };
+        super::diag::log(
+            self.permit.root,
+            &format!(
+                "smart_tray write window={} target={} actual={} outcome={} reason={}",
+                entry.window_log_id,
+                format_rect(Some(entry.target)),
+                format_rect(entry.actual),
+                entry.outcome.outcome_kind(),
+                entry.outcome.reason_code()
+            ),
+        );
+    }
     fn before_position_attempt(&self, id: &WindowIdentity) -> bool {
         let p = self.permit;
         if self.sent.get()

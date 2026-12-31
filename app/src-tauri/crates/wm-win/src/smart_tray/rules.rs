@@ -298,10 +298,32 @@ pub fn save(path: &Path, layouts: &[Rule]) -> Result<(), &'static str> {
 }
 
 pub fn save_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::{fs, io::Write};
-    fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = fs::File::create_new(&temp)?;
+    use std::{
+        fs,
+        io::{ErrorKind, Write},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
+    let file_name = path
+        .file_name()
+        .ok_or(ErrorKind::InvalidInput)?
+        .to_string_lossy();
+    let (temp, mut file) = {
+        let mut attempt = 0;
+        loop {
+            let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+            match fs::File::create_new(&candidate) {
+                Ok(file) => break (candidate, file),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && attempt < 8 => {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
     let result = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
     if let Err(error) = result.and_then(|_| fs::rename(&temp, path)) {
@@ -574,6 +596,26 @@ mod tests {
         assert!(load(&path).unwrap().is_empty());
         std::fs::write(&path, b"[{}]").unwrap();
         assert!(load(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_file_ignores_stale_pid_tmp_and_supports_repeated_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "awm-save-tmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memory.json");
+        let stale = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&stale, b"stale").unwrap();
+        save_file(&path, b"first").unwrap();
+        save_file(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -66,9 +66,9 @@ fn drain_commands() {
     loop {
         let command = WORKER.with(|state| {
             state
-                .borrow()
-                .as_ref()
-                .and_then(|worker| worker.commands.try_recv().ok())
+                .try_borrow()
+                .ok()
+                .and_then(|s| s.as_ref().and_then(|worker| worker.commands.try_recv().ok()))
         });
         let Some(command) = command else { break };
         if execute_command(command) {
@@ -81,7 +81,9 @@ fn drain_commands() {
 
 fn execute_command(command: Command) -> bool {
     WORKER.with(|state| {
-        let mut state = state.borrow_mut();
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return false;
+        };
         let Some(worker) = state.as_mut() else {
             return false;
         };
@@ -133,12 +135,12 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_APP_COMMAND {
-        drain_commands();
+        let _ = std::panic::catch_unwind(drain_commands);
         return LRESULT(0);
     }
     if msg == WM_HOTKEY {
         let hit = WORKER.with(|state| {
-            let state = state.borrow();
+            let state = state.try_borrow().ok()?;
             let worker = state.as_ref()?;
             let found = worker
                 .engine
